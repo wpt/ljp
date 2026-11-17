@@ -163,20 +163,6 @@ func ParseComments(ctx context.Context, client *Client, user string, id int) ([]
 	return BuildCommentTree(all), nil
 }
 
-// formatBody converts raw body HTML to format, which must be a normalized
-// value from Client.effectiveFormat. Shared by the post body and comment
-// bodies so output is consistent across both.
-func formatBody(format, raw string) string {
-	switch format {
-	case FormatMarkdown:
-		return HTMLToMarkdown(raw)
-	case FormatText:
-		return htmlToText(raw)
-	default:
-		return raw
-	}
-}
-
 // fetchCommentsPage fetches one flat-view comment page. detectPages controls
 // whether the page is parsed for the pagination max — only needed for page 1,
 // so callers fetching pages 2..N pass false to skip a full DOM parse.

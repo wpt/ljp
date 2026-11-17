@@ -2,7 +2,9 @@ package lj
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/PuerkitoBio/goquery"
 	"golang.org/x/net/html"
@@ -43,7 +45,10 @@ func renderNode(child *goquery.Selection) string {
 		return ""
 	}
 	if node.Type == html.TextNode {
-		return escapeMarkdown(node.Data)
+		// A newline in HTML source is just whitespace — a browser renders it as
+		// a space. Kept verbatim it would end the Markdown line, and next to a
+		// <br> it turned a line break into a paragraph break.
+		return escapeMarkdown(sourceNewlines.ReplaceAllString(node.Data, " "))
 	}
 	if node.Type != html.ElementNode {
 		return ""
@@ -51,13 +56,13 @@ func renderNode(child *goquery.Selection) string {
 
 	switch goquery.NodeName(child) {
 	case "br":
-		return "\n"
+		return hardBreak + "\n"
 	case "p":
-		return "\n\n" + strings.TrimSpace(nodeToMarkdown(child)) + "\n\n"
+		return "\n\n" + trimBlock(nodeToMarkdown(child)) + "\n\n"
 	case "div":
 		// Line-level container: one newline so div-per-line posts don't collapse
 		// onto a single line, but not a full paragraph break.
-		return "\n" + strings.TrimSpace(nodeToMarkdown(child)) + "\n"
+		return "\n" + trimBlock(nodeToMarkdown(child)) + "\n"
 	case "b", "strong":
 		return emphasis("**", nodeToMarkdown(child))
 	case "i", "em":
@@ -71,7 +76,7 @@ func renderNode(child *goquery.Selection) string {
 		return "\n\n```\n" + strings.Trim(child.Text(), "\n") + "\n```\n\n"
 	case "a":
 		href, _ := child.Attr("href")
-		text := strings.TrimSpace(nodeToMarkdown(child))
+		text := trimBlock(nodeToMarkdown(child))
 		if href != "" && text != "" {
 			return fmt.Sprintf("[%s](%s)", text, href)
 		}
@@ -81,7 +86,7 @@ func renderNode(child *goquery.Selection) string {
 		alt, _ := child.Attr("alt")
 		return fmt.Sprintf("![%s](%s)", alt, src)
 	case "blockquote":
-		inner := strings.TrimSpace(nodeToMarkdown(child))
+		inner := trimBlock(nodeToMarkdown(child))
 		var buf strings.Builder
 		buf.WriteString("\n\n")
 		for _, line := range strings.Split(inner, "\n") {
@@ -98,17 +103,17 @@ func renderNode(child *goquery.Selection) string {
 	case "hr":
 		return "\n\n---\n\n"
 	case "h1":
-		return "\n\n# " + strings.TrimSpace(nodeToMarkdown(child)) + "\n\n"
+		return "\n\n# " + trimBlock(nodeToMarkdown(child)) + "\n\n"
 	case "h2":
-		return "\n\n## " + strings.TrimSpace(nodeToMarkdown(child)) + "\n\n"
+		return "\n\n## " + trimBlock(nodeToMarkdown(child)) + "\n\n"
 	case "h3":
-		return "\n\n### " + strings.TrimSpace(nodeToMarkdown(child)) + "\n\n"
+		return "\n\n### " + trimBlock(nodeToMarkdown(child)) + "\n\n"
 	case "h4", "h5", "h6":
-		return "\n\n#### " + strings.TrimSpace(nodeToMarkdown(child)) + "\n\n"
+		return "\n\n#### " + trimBlock(nodeToMarkdown(child)) + "\n\n"
 	case "tr":
-		return "\n" + strings.TrimSpace(nodeToMarkdown(child)) + "\n"
+		return "\n" + trimBlock(nodeToMarkdown(child)) + "\n"
 	case "td", "th":
-		return strings.TrimSpace(nodeToMarkdown(child)) + " "
+		return trimBlock(nodeToMarkdown(child)) + " "
 	case "center":
 		return nodeToMarkdown(child)
 	case "li":
@@ -153,16 +158,16 @@ func renderListItem(li *goquery.Selection, ordered bool, depth, n int) string {
 			inline.WriteString(renderNode(child))
 		}
 	})
-	return indent + marker + strings.TrimSpace(inline.String()) + "\n" + nested.String()
+	return indent + marker + trimBlock(inline.String()) + "\n" + nested.String()
 }
 
 // emphasis wraps inner in marker, but moves any leading/trailing whitespace
 // outside the markers — "** text **" is invalid CommonMark emphasis, "**text**"
 // with the spaces around it is correct.
 func emphasis(marker, inner string) string {
-	trimmedLeft := strings.TrimLeft(inner, " \t\n")
+	trimmedLeft := strings.TrimLeft(inner, " \t\n"+hardBreak)
 	lead := inner[:len(inner)-len(trimmedLeft)]
-	core := strings.TrimRight(trimmedLeft, " \t\n")
+	core := strings.TrimRight(trimmedLeft, " \t\n"+hardBreak)
 	trail := trimmedLeft[len(core):]
 	if core == "" {
 		return inner // nothing to emphasize
@@ -174,6 +179,7 @@ func emphasis(marker, inner string) string {
 // literal post text (a*b, file_name, [x]) into formatting. Backslash is escaped
 // first via the replacer's left-to-right single pass.
 var mdEscaper = strings.NewReplacer(
+	hardBreak, "", // reserved as the <br> marker
 	`\`, `\\`,
 	"`", "\\`",
 	"*", `\*`,
@@ -182,18 +188,59 @@ var mdEscaper = strings.NewReplacer(
 	"]", `\]`,
 )
 
+// sourceNewlines is a whitespace run that contains a line break.
+var sourceNewlines = regexp.MustCompile(`[ \t]*[\r\n][\s]*`)
+
 func escapeMarkdown(s string) string {
 	return mdEscaper.Replace(s)
 }
 
-// tidyMarkdown collapses runs of blank lines to a single blank line and trims
-// trailing whitespace, so the per-node "\n\n" block padding doesn't pile up.
+// hardBreak marks the end of a line produced by <br>. A lone newline is a soft
+// break in Markdown — renderers join it with the next line — while LJ markup
+// uses <br> for every visible line break. tidyMarkdown turns the marker into a
+// CommonMark hard break (backslash at end of line) wherever text continues on
+// the next line, and drops it before a blank line or at the end of a block,
+// where a break means nothing and the backslash would render literally.
+const hardBreak = "\x00"
+
+// trimBlock is strings.TrimSpace that also drops <br> markers at the edges of
+// a block: a break at the very start or end of a paragraph means nothing.
+func trimBlock(s string) string {
+	return strings.TrimFunc(s, func(r rune) bool { return r == 0 || unicode.IsSpace(r) })
+}
+
+// blankLine reports whether ln has no content once whitespace, <br> markers
+// and blockquote prefixes are stripped.
+func blankLine(ln string) bool {
+	return strings.TrimLeft(strings.TrimRight(ln, " \t"+hardBreak), "> ") == ""
+}
+
+// tidyMarkdown resolves <br> markers (see hardBreak), collapses runs of blank
+// lines to a single blank line and trims trailing whitespace, so the per-node
+// "\n\n" block padding doesn't pile up.
 func tidyMarkdown(s string) string {
 	lines := strings.Split(s, "\n")
+	for i, ln := range lines {
+		if !strings.Contains(ln, hardBreak) {
+			continue
+		}
+		breakAtEnd := strings.HasSuffix(strings.TrimRight(ln, " \t"), hardBreak)
+		ln = strings.TrimRight(strings.ReplaceAll(ln, hardBreak, ""), " \t")
+		if breakAtEnd && !blankLine(ln) && i+1 < len(lines) && !blankLine(lines[i+1]) {
+			ln += `\`
+			// "<br>\n  text": the source newline collapsed to a space; it must
+			// not indent the continuation line.
+			lines[i+1] = strings.TrimLeft(lines[i+1], " \t")
+		}
+		lines[i] = ln
+	}
 	out := make([]string, 0, len(lines))
 	blanks := 0
 	for _, ln := range lines {
 		ln = strings.TrimRight(ln, " \t")
+		if ln != "" && blankLine(ln) {
+			ln = strings.TrimRight(ln, " ") // "> " (blank quote line) → ">"
+		}
 		if ln == "" {
 			blanks++
 			if blanks > 1 {
@@ -285,4 +332,18 @@ func stripTags(htmlStr string) string {
 		return htmlStr
 	}
 	return doc.Text()
+}
+
+// formatBody converts raw body HTML to format, which must be a normalized
+// value from Client.effectiveFormat. Shared by the post body and comment
+// bodies so output is consistent across both.
+func formatBody(format, raw string) string {
+	switch format {
+	case FormatMarkdown:
+		return HTMLToMarkdown(raw)
+	case FormatText:
+		return htmlToText(raw)
+	default:
+		return raw
+	}
 }

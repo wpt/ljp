@@ -9,8 +9,19 @@ func TestHTMLToMarkdown(t *testing.T) {
 		want string
 	}{
 		{name: "plain text", html: "hello world", want: "hello world"},
-		{name: "br", html: "line1<br>line2", want: "line1\nline2"},
-		{name: "br slash", html: "line1<br/>line2", want: "line1\nline2"},
+		// A single <br> must survive as a CommonMark hard break: a bare newline
+		// is a soft break, and renderers would join the two lines.
+		{name: "br", html: "line1<br>line2", want: "line1\\\nline2"},
+		{name: "br slash", html: "line1<br/>line2", want: "line1\\\nline2"},
+		{name: "verse", html: "one<br/>two<br/>three<br/><br/>four", want: "one\\\ntwo\\\nthree\n\nfour"},
+		{name: "br at block edges", html: "<p><br>text<br></p>", want: "text"},
+		{name: "br after emphasis", html: "<i>Кликабельно</i><br/>30 декабря", want: "*Кликабельно*\\\n30 декабря"},
+		{name: "br inside emphasis", html: "<b>bold<br></b>next", want: "**bold**\\\nnext"},
+		{name: "br in blockquote", html: "<blockquote>a<br>b<br><br>c</blockquote>", want: "> a\\\n> b\n>\n> c"},
+		{name: "br in list item", html: "<ul><li>a<br></li><li>b</li></ul>", want: "- a\n- b"},
+		// Newlines in HTML source are whitespace, not line breaks.
+		{name: "source newline", html: "one\ntwo", want: "one two"},
+		{name: "source newline after br", html: "one<br>\n  two", want: "one\\\ntwo"},
 		{name: "paragraph", html: "<p>first</p><p>second</p>", want: "first\n\nsecond"},
 		{name: "bold", html: "<b>bold</b> text", want: "**bold** text"},
 		{name: "strong", html: "<strong>bold</strong>", want: "**bold**"},
