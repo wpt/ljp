@@ -1,6 +1,7 @@
 package lj
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -77,6 +78,7 @@ var discardLogger = slog.New(slog.DiscardHandler)
 type Client struct {
 	http         *http.Client
 	baseURL      string
+	xmlrpcURL    string // LJ XML-RPC endpoint for the post index; "" disables it
 	retryBackoff time.Duration
 	// sleep waits out one retry delay; nil means a real timer. A test seam like
 	// retryBackoff and baseURL: it lets the retry ladder be asserted on exactly,
@@ -140,6 +142,7 @@ func NewClient() *Client {
 	return &Client{
 		http:            &http.Client{Transport: t},
 		baseURL:         defaultBaseURL,
+		xmlrpcURL:       defaultXMLRPCURL,
 		retryBackoff:    defaultBackoff,
 		HTTPConcurrency: n,
 	}
@@ -193,8 +196,21 @@ func (c *Client) concurrency() int {
 // the journal username. Useful for tests pointing at httptest.Server or for
 // pointing at an LJ-compatible mirror — most callers should leave this alone.
 // Call before issuing requests.
+//
+// It also disables the XML-RPC post index, which lives on www.livejournal.com
+// and would list the real journal rather than the mirror's; call
+// SetXMLRPCURL afterwards to point the index at a matching endpoint.
 func (c *Client) SetBaseURL(format string) {
 	c.baseURL = format
+	c.xmlrpcURL = ""
+}
+
+// SetXMLRPCURL sets the LiveJournal XML-RPC endpoint used for the post index
+// (default "https://www.livejournal.com/interface/xmlrpc"). Empty disables
+// it; index functions then fall back to scraping journal pages. Call before
+// issuing requests.
+func (c *Client) SetXMLRPCURL(u string) {
+	c.xmlrpcURL = u
 }
 
 // SetConcurrency adjusts fan-out width AND the underlying http.Transport's
@@ -235,7 +251,10 @@ func (c *Client) journalHost(user string) string {
 // with exponential backoff capped at maxBackoff. Honours caller cancellation
 // immediately. On any non-OK terminal status the response body is closed and an
 // error is returned; callers that succeed own resp.Body.
-func (c *Client) do(ctx context.Context, method, url string) (*http.Response, error) {
+//
+// body, when non-nil, is sent as text/xml on every attempt (the XML-RPC index
+// calls are read-only, so re-sending them is safe).
+func (c *Client) do(ctx context.Context, method, url string, body []byte) (*http.Response, error) {
 	if c.http == nil {
 		return nil, fmt.Errorf("lj: Client not initialised — use lj.NewClient")
 	}
@@ -259,11 +278,18 @@ func (c *Client) do(ctx context.Context, method, url string) (*http.Response, er
 			}
 		}
 
-		req, err := http.NewRequestWithContext(ctx, method, url, nil)
+		var reqBody io.Reader
+		if body != nil {
+			reqBody = bytes.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, url, reqBody)
 		if err != nil {
 			return nil, err
 		}
 		req.Header.Set("User-Agent", userAgent)
+		if body != nil {
+			req.Header.Set("Content-Type", "text/xml")
+		}
 
 		resp, err := c.http.Do(req)
 		if err != nil {
@@ -341,7 +367,18 @@ func parseRetryAfter(v string) time.Duration {
 // body. Honours ctx cancellation at every retry step. Sets the package
 // User-Agent automatically.
 func (c *Client) Get(ctx context.Context, url string) (*http.Response, error) {
-	resp, err := c.do(ctx, http.MethodGet, url)
+	resp, err := c.do(ctx, http.MethodGet, url, nil)
+	return checkOK(url, resp, err)
+}
+
+// post sends body (XML) through the retry loop; same contract as Get.
+func (c *Client) post(ctx context.Context, url string, body []byte) (*http.Response, error) {
+	resp, err := c.do(ctx, http.MethodPost, url, body)
+	return checkOK(url, resp, err)
+}
+
+// checkOK turns a non-200 terminal response into a *StatusError.
+func checkOK(url string, resp *http.Response, err error) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -357,7 +394,7 @@ func (c *Client) Get(ctx context.Context, url string) (*http.Response, error) {
 // FindFirstPostID's binary search. (false, nil) means a terminal non-200
 // (typically 404); (false, err) means transport failure that exhausted retries.
 func (c *Client) Exists(ctx context.Context, url string) (bool, error) {
-	resp, err := c.do(ctx, http.MethodHead, url)
+	resp, err := c.do(ctx, http.MethodHead, url, nil)
 	if err != nil {
 		return false, err
 	}
