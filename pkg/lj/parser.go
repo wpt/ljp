@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/url"
 	"os"
 	"path"
@@ -20,7 +19,6 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-const maxCommentPages = 1000
 
 var (
 	// postLinkRe matches a post-id .html segment, anchored on .html$ (with
@@ -63,6 +61,7 @@ func ParsePost(ctx context.Context, client *Client, user string, id int) (*Post,
 
 	if sp, err := extractSitePage(body); err == nil {
 		post.ReplyCount = sp.ReplyCount
+		post.replyCountKnown = true
 	} else {
 		client.log().Warn("extract Site.page failed", "user", user, "id", id, "err", err)
 	}
@@ -116,146 +115,6 @@ func ParsePost(ctx context.Context, client *Client, user string, id int) (*Post,
 	}
 
 	return post, nil
-}
-
-// ParseComments fetches every page of the post's flat-view comments in
-// parallel (bounded by client.HTTPConcurrency) and returns a tree built via
-// BuildCommentTree. The flat view supplies the ParentID for each comment
-// directly, so a single set of fetches is enough — no separate threaded-view
-// pass is needed.
-func ParseComments(ctx context.Context, client *Client, user string, id int) ([]*Comment, error) {
-	// Fetch flat view: it already supplies `parent` per comment, so the threaded
-	// view fetch (previously done for the parent map) is redundant.
-	firstComments, maxPage, err := fetchCommentsPage(ctx, client, user, id, 1, true)
-	if err != nil {
-		return nil, err
-	}
-
-	all := firstComments
-	if maxPage > 1 {
-		// Pages 2..maxPage in parallel — bound by client.HTTPConcurrency (which also
-		// caps the underlying http.Transport's MaxConnsPerHost so we don't open more
-		// sockets than we can use).
-		eg, ectx := errgroup.WithContext(ctx)
-		eg.SetLimit(client.concurrency())
-		results := make([][]*Comment, maxPage-1)
-		for page := 2; page <= maxPage; page++ {
-			idx := page - 2
-			eg.Go(func() error {
-				// Only page 1 needs pagination detection; skip the full DOM parse
-				// detectMaxPage does on every later page.
-				comments, _, err := fetchCommentsPage(ectx, client, user, id, page, false)
-				if err != nil {
-					return fmt.Errorf("flat page %d: %w", page, err)
-				}
-				results[idx] = comments
-				return nil
-			})
-		}
-		if err := eg.Wait(); err != nil {
-			return nil, err
-		}
-		for _, page := range results {
-			all = append(all, page...)
-		}
-	}
-
-	return BuildCommentTree(all), nil
-}
-
-// fetchCommentsPage fetches one flat-view comment page. detectPages controls
-// whether the page is parsed for the pagination max — only needed for page 1,
-// so callers fetching pages 2..N pass false to skip a full DOM parse.
-func fetchCommentsPage(ctx context.Context, client *Client, user string, id, page int, detectPages bool) ([]*Comment, int, error) {
-	log := client.log()
-	url := client.commentsURL(user, id, page)
-	log.Debug("fetching comments page", "page", page)
-	resp, err := client.Get(ctx, url)
-	if err != nil {
-		return nil, 0, fmt.Errorf("fetch comments page %d: %w", page, err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, 0, fmt.Errorf("read comments page %d: %w", page, err)
-	}
-
-	maxPage := 1
-	if detectPages {
-		maxPage = detectMaxPage(body, log)
-	}
-
-	sp, err := extractSitePage(body)
-	if err != nil {
-		return nil, 0, fmt.Errorf("extract Site.page page=%d: %w", page, err)
-	}
-
-	format := client.effectiveFormat()
-	var comments []*Comment
-	for _, rc := range sp.Comments {
-		article := rc.Article
-		// Comment bodies can embed images too — download them like ParsePost
-		// does for the post body, so an offline archive doesn't reach for the
-		// network when comments are rendered. Skipped for FormatText for the
-		// same reason as in ParsePost: the rewritten src would be discarded.
-		if client.ImagesDir != "" && format != FormatText {
-			article = downloadImages(ctx, client, article)
-		}
-		c := &Comment{
-			ID:       rc.DTalkID,
-			TalkID:   rc.TalkID,
-			ParentID: rc.Parent,
-			Level:    rc.Level,
-			Author:   rc.DName,
-			Username: rc.UName,
-			Date:     rc.CTime,
-			DateUnix: rc.CTimeTS,
-			// Honour BodyFormat so `--format markdown/text` comments match the
-			// post body instead of staying raw HTML.
-			Body:    formatBody(format, article),
-			Subject: rc.Subject,
-			Userpic: rc.Userpic,
-			Deleted: rc.Deleted != 0,
-		}
-		comments = append(comments, c)
-	}
-	log.Debug("comments page fetched", "page", page, "count", len(comments))
-
-	return comments, maxPage, nil
-}
-
-// detectMaxPage finds the highest pagination page number by scanning <a> hrefs
-// that look like pagination links (have BOTH page=N and format=light query params).
-// Returns 1 if no pagination links are found. Caps at maxCommentPages.
-func detectMaxPage(body []byte, log *slog.Logger) int {
-	doc, err := goquery.NewDocumentFromReader(bytes.NewReader(body))
-	if err != nil {
-		return 1
-	}
-	maxN := 1
-	doc.Find("a[href]").EachWithBreak(func(_ int, s *goquery.Selection) bool {
-		href, _ := s.Attr("href")
-		u, err := url.Parse(href)
-		if err != nil {
-			return true
-		}
-		q := u.Query()
-		if q.Get("format") != "light" {
-			return true
-		}
-		n, err := strconv.Atoi(q.Get("page"))
-		if err != nil || n <= maxN {
-			return true
-		}
-		maxN = n
-		return true
-	})
-	if maxN > maxCommentPages {
-		log.Warn("comment pagination exceeds cap, truncating", "detected", maxN, "cap", maxCommentPages)
-		maxN = maxCommentPages
-	}
-	return maxN
 }
 
 // extractSitePage finds the real Site.page object. The literal "Site.page = "

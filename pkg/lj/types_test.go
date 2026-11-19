@@ -146,6 +146,31 @@ func TestCountComments(t *testing.T) {
 	}
 }
 
+// TestCountCommentsSkipsDeletedPlaceholders: a deleted comment kept only to
+// hold its replies in place is not itself a comment.
+func TestCountCommentsSkipsDeletedPlaceholders(t *testing.T) {
+	tree := []*Comment{{ID: 1, Deleted: true, Children: []*Comment{{ID: 2}, {ID: 3}}}}
+	if got := CountComments(tree); got != 2 {
+		t.Errorf("CountComments = %d, want 2", got)
+	}
+}
+
+func TestPruneDeleted(t *testing.T) {
+	tree := []*Comment{
+		{ID: 1, Deleted: true}, // leaf: dropped
+		{ID: 2, Deleted: true, Children: []*Comment{{ID: 3, Deleted: true}}}, // only dead below: dropped
+		{ID: 4, Deleted: true, Children: []*Comment{{ID: 5}}},                // live reply: kept
+		{ID: 6, Children: []*Comment{{ID: 7, Deleted: true}, {ID: 8}}},       // dead child dropped
+	}
+	got := pruneDeleted(tree)
+	if len(got) != 2 || got[0].ID != 4 || got[1].ID != 6 {
+		t.Fatalf("roots = %+v, want [4 6]", got)
+	}
+	if len(got[1].Children) != 1 || got[1].Children[0].ID != 8 {
+		t.Errorf("children of 6 = %+v, want [8]", got[1].Children)
+	}
+}
+
 func TestCountCommentsEmpty(t *testing.T) {
 	if got := CountComments(nil); got != 0 {
 		t.Errorf("CountComments(nil) = %d, want 0", got)

@@ -496,6 +496,16 @@ func (c *Client) commentsURL(user string, id, page int) string {
 	return fmt.Sprintf(c.baseURL+"/%d.html?view=flat&page=%d&format=light", user, id, page)
 }
 
+// threadPageURL is page N of a post's root threads, every subtree expanded.
+func (c *Client) threadPageURL(user string, id, page int) string {
+	return fmt.Sprintf(c.baseURL+"/__rpc_get_thread?journal=%s&itemid=%d&expand_all=1&page=%d", user, user, id, page)
+}
+
+// threadURL is the expanded subtree rooted at comment dtalkid.
+func (c *Client) threadURL(user string, id, dtalkid int) string {
+	return fmt.Sprintf(c.baseURL+"/__rpc_get_thread?journal=%s&itemid=%d&expand_all=1&thread=%d", user, user, id, dtalkid)
+}
+
 func (c *Client) journalURL(user string, skip int) string {
 	return fmt.Sprintf(c.baseURL+"/?skip=%d", user, skip)
 }

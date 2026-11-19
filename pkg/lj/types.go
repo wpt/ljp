@@ -29,6 +29,17 @@ type Post struct {
 	// Comments is nil until you assign ParseComments output, which is already a
 	// built tree — do not run BuildCommentTree on it again.
 	Comments []*Comment `json:"comments,omitempty"`
+
+	// replyCountKnown is set by ParsePost when the page's Site.page parsed, so
+	// ReplyCount == 0 genuinely means "no replies" rather than "unknown".
+	replyCountKnown bool
+}
+
+// NoReplies reports whether the post page said the post has no comments, in
+// which case a ParseComments call can be skipped. It is false whenever that is
+// unknown — Site.page missing from the page, or a Post decoded from JSON.
+func (p *Post) NoReplies() bool {
+	return p.replyCountKnown && p.ReplyCount == 0
 }
 
 // OGMeta is OpenGraph metadata extracted from the post's <meta property="og:*">.
@@ -63,9 +74,13 @@ type Comment struct {
 	Children []*Comment `json:"children,omitempty"`
 }
 
-// rawComment is the JSON shape inside Site.page.comments. We previously also
-// parsed `thread` and `loaded` to bridge the threaded view (where collapsed
-// comments had empty bodies); after the flat-view-only migration both are dead.
+// rawComment is one entry of a comments array — __rpc_get_thread's JSON or
+// the flat view's Site.page. An entry with DTalkID 0 is a "N more comments"
+// stub whose Data lists the dtalkids of the collapsed subtree roots
+// ("id:id:id"). Loaded 0 means LJ sent the comment without its body. Level is
+// not read: ?thread= responses report it relative to the expanded subtree, so
+// ParseComments derives it from the built tree instead. Root comments carry no
+// "parent" key at all in __rpc_get_thread output; it decodes as 0.
 type rawComment struct {
 	Article string `json:"article"`
 	UName   string `json:"uname"`
@@ -73,12 +88,13 @@ type rawComment struct {
 	TalkID  int    `json:"talkid"`
 	DTalkID int    `json:"dtalkid"`
 	Parent  int    `json:"parent"`
-	Level   int    `json:"level"`
 	CTime   string `json:"ctime"`
 	CTimeTS int64  `json:"ctime_ts"`
 	Subject string `json:"subject"`
 	Userpic string `json:"userpic"`
 	Deleted int    `json:"deleted"`
+	Loaded  int    `json:"loaded"`
+	Data    string `json:"data"`
 }
 
 type sitePage struct {
@@ -139,8 +155,9 @@ func formsCycle(c, parent *Comment, byID map[int]*Comment) bool {
 }
 
 // CountComments returns the total number of comments in a tree (including
-// nested children). Iterative with a visited set so a cyclic/malformed tree
-// cannot stack-overflow or loop forever.
+// nested children). Deleted placeholders are walked through but not counted.
+// Iterative with a visited set so a cyclic/malformed tree cannot
+// stack-overflow or loop forever.
 func CountComments(comments []*Comment) int {
 	visited := make(map[*Comment]bool)
 	stack := append([]*Comment(nil), comments...)
@@ -152,7 +169,9 @@ func CountComments(comments []*Comment) int {
 			continue
 		}
 		visited[c] = true
-		n++
+		if !c.Deleted {
+			n++
+		}
 		stack = append(stack, c.Children...)
 	}
 	return n

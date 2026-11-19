@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 
 	"github.com/wpt/ljp/pkg/lj"
 )
@@ -22,11 +23,11 @@ const fakePost = `<!DOCTYPE html>
 </div>
 </body></html>`
 
-const fakeComments = `<html><body>
-<script>Site.page = {"replycount":1,"comments":[
-{"article":"hi","uname":"u1","dname":"User One","talkid":100,"dtalkid":1000,"parent":0,"level":1,"ctime":"January 1 2020, 12:00:00 UTC","ctime_ts":1577836800,"subject":"","userpic":"","deleted":0}
-]};</script>
-</body></html>`
+// fakeThread is a minimal __rpc_get_thread reply: one comment and a reply.
+const fakeThread = `{"replycount":2,"comments":[
+{"article":"hi","uname":"u1","dname":"User One","talkid":100,"dtalkid":1000,"level":1,"loaded":1,"ctime":"January 1 2020, 12:00:00 UTC","ctime_ts":1577836800},
+{"article":"hello back","uname":"u2","dname":"User Two","talkid":101,"dtalkid":1001,"parent":1000,"level":2,"loaded":1,"ctime":"January 1 2020, 12:05:00 UTC","ctime_ts":1577837100}
+]}`
 
 // Example_parsePost demonstrates the minimal flow: construct a Client,
 // fetch a single post.
@@ -52,8 +53,8 @@ func Example_parsePost() {
 // CountComments returns the total number across all nested children.
 func Example_parseComments() {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("format") == "light" {
-			fmt.Fprint(w, fakeComments)
+		if strings.HasSuffix(r.URL.Path, "/__rpc_get_thread") {
+			fmt.Fprint(w, fakeThread)
 			return
 		}
 		fmt.Fprint(w, fakePost)
@@ -69,7 +70,10 @@ func Example_parseComments() {
 		return
 	}
 	fmt.Println("total:", lj.CountComments(tree))
-	// Output: total: 1
+	fmt.Println(tree[0].Author, "->", tree[0].Children[0].Author)
+	// Output:
+	// total: 2
+	// User One -> User Two
 }
 
 // Example_buildCommentTree shows the flat→tree transformation in isolation.

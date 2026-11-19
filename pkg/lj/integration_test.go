@@ -8,8 +8,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -64,62 +66,18 @@ func TestParsePostFull(t *testing.T) {
 }
 
 func TestParseCommentsFull(t *testing.T) {
+	var mu sync.Mutex
+	var pagesSeen []int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		page := queryPage(r)
-		fmt.Fprint(w, testCommentsHTML(page, 2))
-	}))
-	defer srv.Close()
-
-	client := newTestClient(srv.URL)
-	client.baseURL = srv.URL + "/%s"
-
-	ctx := context.Background()
-	tree, err := ParseComments(ctx, client, "testuser", 12345)
-	if err != nil {
-		t.Fatalf("ParseComments: %v", err)
-	}
-
-	// Should have 2 root comments: "first comment" (with 1 child) and "page two comment"
-	if len(tree) != 2 {
-		t.Fatalf("roots = %d, want 2", len(tree))
-	}
-	if tree[0].Body != "first comment" {
-		t.Errorf("root[0] body = %q", tree[0].Body)
-	}
-	if len(tree[0].Children) != 1 {
-		t.Fatalf("root[0] children = %d, want 1", len(tree[0].Children))
-	}
-	if tree[0].Children[0].Body != "reply" {
-		t.Errorf("child body = %q", tree[0].Children[0].Body)
-	}
-	// Flat view supplies parent IDs directly — confirm the reply links back.
-	if tree[0].Children[0].ParentID != 1000 {
-		t.Errorf("child parent_id = %d, want 1000", tree[0].Children[0].ParentID)
-	}
-	// Pin the Level and DateUnix mapping from Site.page JSON so a regression in
-	// fetchCommentsPage's field mapping is caught.
-	if tree[0].Level != 1 {
-		t.Errorf("root level = %d, want 1", tree[0].Level)
-	}
-	if tree[0].Children[0].Level != 2 {
-		t.Errorf("child level = %d, want 2", tree[0].Children[0].Level)
-	}
-	if tree[0].DateUnix != 1577836800 {
-		t.Errorf("root date_unix = %d, want 1577836800", tree[0].DateUnix)
-	}
-	if tree[1].Body != "page two comment" {
-		t.Errorf("root[1] body = %q", tree[1].Body)
-	}
-}
-
-// TestParseCommentsDeduplicatesOverfetch simulates LJ's 'returns last page
-// forever' quirk: the server claims maxPage=3 but returns the same payload
-// for every page request. Without dedupe in BuildCommentTree the tree would
-// have triple-counted comments. The test pins the idempotency contract.
-func TestParseCommentsDeduplicatesOverfetch(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Always return page 1 payload, regardless of which page was requested.
-		fmt.Fprint(w, testCommentsHTML(1, 3))
+		if r.URL.Query().Get("thread") == "" {
+			mu.Lock()
+			pagesSeen = append(pagesSeen, queryPage(r))
+			mu.Unlock()
+		}
+		if !serveThreads(w, r) {
+			t.Errorf("unexpected request %s", r.URL)
+			http.NotFound(w, r)
+		}
 	}))
 	defer srv.Close()
 
@@ -130,11 +88,158 @@ func TestParseCommentsDeduplicatesOverfetch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseComments: %v", err)
 	}
-	if len(tree) != 1 {
-		t.Fatalf("roots = %d, want 1 (duplicates collapsed)", len(tree))
+
+	// Roots in talkid (posting) order: 1000, the deleted placeholder 1002 (it
+	// keeps a live reply), 2000. The deleted leaf 1005 is dropped.
+	var rootIDs []int
+	for _, c := range tree {
+		rootIDs = append(rootIDs, c.ID)
 	}
-	if len(tree[0].Children) != 1 {
-		t.Fatalf("children = %d, want 1 (duplicates collapsed)", len(tree[0].Children))
+	if want := []int{1000, 1002, 2000}; !reflect.DeepEqual(rootIDs, want) {
+		t.Fatalf("root IDs = %v, want %v", rootIDs, want)
+	}
+	first := tree[0]
+	if first.Body != "first comment" || first.Level != 1 || first.DateUnix != 1577836800 {
+		t.Errorf("root[0] = %+v", first)
+	}
+	if len(first.Children) != 1 || first.Children[0].ID != 1001 {
+		t.Fatalf("root[0] children = %+v, want [1001]", first.Children)
+	}
+	reply := first.Children[0]
+	if reply.Body != "reply" || reply.ParentID != 1000 || reply.Level != 2 || reply.Subject != "re" {
+		t.Errorf("reply = %+v", reply)
+	}
+	// 1003 sat behind a "more" stub; its ?thread= response says level 1
+	// (relative), but the tree puts it at depth 3.
+	if len(reply.Children) != 1 || reply.Children[0].Body != "deep reply" || reply.Children[0].Level != 3 {
+		t.Fatalf("stubbed subtree not expanded: %+v", reply.Children)
+	}
+	deleted := tree[1]
+	if !deleted.Deleted || deleted.Body != "" {
+		t.Errorf("placeholder = %+v, want deleted with empty body", deleted)
+	}
+	if len(deleted.Children) != 1 || deleted.Children[0].Body != "collapsed reply" {
+		t.Fatalf("collapsed reply not loaded via ?thread=: %+v", deleted.Children)
+	}
+	// /away?to= wrapping is undone, and the target stays a valid attribute.
+	if got, want := tree[2].Body, `see <a href='https://example.com/a?b=1&amp;c=2' rel='nofollow'>this</a>`; got != want {
+		t.Errorf("away link body = %q, want %q", got, want)
+	}
+	if n := CountComments(tree); n != 5 {
+		t.Errorf("CountComments = %d, want 5 (placeholder not counted)", n)
+	}
+	// After page 2 only 3 of the 5 live comments are loaded (one is behind a
+	// stub, one collapsed), so page 3 is asked for; it repeats page 2 and the
+	// walk stops there.
+	if want := []int{1, 2, 3}; !reflect.DeepEqual(pagesSeen, want) {
+		t.Errorf("pages fetched = %v, want %v", pagesSeen, want)
+	}
+}
+
+// TestParseCommentsStopsOnRepeatedPage covers LJ's "last page returns
+// forever" quirk when replycount can't be reached (screened comments count
+// toward it but are never served): the walk stops at the first page that adds
+// nothing, and the duplicates collapse.
+func TestParseCommentsStopsOnRepeatedPage(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		fmt.Fprint(w, threadJSON(10,
+			`{"article":"a","talkid":1,"dtalkid":10,"loaded":1}`,
+			`{"article":"b","talkid":2,"dtalkid":11,"parent":10,"loaded":1}`))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(srv.URL)
+	client.baseURL = srv.URL + "/%s"
+
+	tree, err := ParseComments(context.Background(), client, "testuser", 12345)
+	if err != nil {
+		t.Fatalf("ParseComments: %v", err)
+	}
+	if len(tree) != 1 || len(tree[0].Children) != 1 {
+		t.Fatalf("tree = %+v, want one root with one reply", tree)
+	}
+	if n := requests.Load(); n != 2 {
+		t.Errorf("requests = %d, want 2 (page 2 repeats page 1, walk stops)", n)
+	}
+}
+
+// TestParseCommentsStopsAtReplyCount: once every reply LJ counts is loaded,
+// no further page is requested — a small post costs one request.
+func TestParseCommentsStopsAtReplyCount(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		fmt.Fprint(w, threadJSON(2,
+			`{"article":"a","talkid":1,"dtalkid":10,"loaded":1}`,
+			`{"article":"b","talkid":2,"dtalkid":11,"parent":10,"loaded":1}`))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(srv.URL)
+	client.baseURL = srv.URL + "/%s"
+
+	if _, err := ParseComments(context.Background(), client, "testuser", 12345); err != nil {
+		t.Fatalf("ParseComments: %v", err)
+	}
+	if n := requests.Load(); n != 1 {
+		t.Errorf("requests = %d, want 1", n)
+	}
+}
+
+// TestParseCommentsFallsBackToFlat: when __rpc_get_thread is unusable, the
+// flat view still yields every comment — as roots, since flat pages carry no
+// parent links.
+func TestParseCommentsFallsBackToFlat(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/__rpc_get_thread") {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("view") != "flat" {
+			t.Errorf("unexpected request %s", r.URL)
+		}
+		fmt.Fprint(w, testCommentsHTML(queryPage(r), 2))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(srv.URL)
+	client.baseURL = srv.URL + "/%s"
+
+	tree, err := ParseComments(context.Background(), client, "testuser", 12345)
+	if err != nil {
+		t.Fatalf("ParseComments: %v", err)
+	}
+	var bodies []string
+	for _, c := range tree {
+		bodies = append(bodies, c.Body)
+		if c.Level != 1 || len(c.Children) != 0 {
+			t.Errorf("flat fallback comment %d nested: %+v", c.ID, c)
+		}
+	}
+	if want := []string{"first comment", "reply", "page two comment"}; !reflect.DeepEqual(bodies, want) {
+		t.Errorf("bodies = %q, want %q", bodies, want)
+	}
+}
+
+// TestParseCommentsLaterPageErrorIsFatal: only the first page decides the
+// fallback; a failure further in must not silently return a partial tree.
+func TestParseCommentsLaterPageErrorIsFatal(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if queryPage(r) > 1 {
+			http.Error(w, "gone", http.StatusForbidden)
+			return
+		}
+		fmt.Fprint(w, threadJSON(2, `{"article":"a","talkid":1,"dtalkid":10,"loaded":1}`))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(srv.URL)
+	client.baseURL = srv.URL + "/%s"
+
+	if _, err := ParseComments(context.Background(), client, "testuser", 12345); err == nil {
+		t.Fatal("ParseComments succeeded despite a failed page 2")
 	}
 }
 
@@ -543,8 +648,8 @@ func TestParsePostBodyFormats(t *testing.T) {
 
 func TestParseCommentsBodyFormat(t *testing.T) {
 	// Comment bodies must honour BodyFormat too, not stay raw HTML.
-	comment := `{"article":"<b>bold</b> reply","uname":"u","dname":"U","talkid":1,"dtalkid":10,"parent":0,"level":1,"ctime":"","ctime_ts":0,"deleted":0}`
-	page := fmt.Sprintf(`<html><body><script>Site.page = {"replycount":1,"comments":[%s]};</script></body></html>`, comment)
+	comment := `{"article":"<b>bold</b> reply","uname":"u","dname":"U","talkid":1,"dtalkid":10,"level":1,"loaded":1,"ctime":"","ctime_ts":0,"deleted":0}`
+	page := threadJSON(1, comment)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, page)
 	}))
@@ -683,8 +788,7 @@ func TestParseJournalWithComments(t *testing.T) {
 			return
 		}
 
-		if query.Get("format") == "light" {
-			fmt.Fprint(w, testCommentsHTML(1, 1))
+		if serveThreads(w, r) {
 			return
 		}
 
@@ -706,8 +810,8 @@ func TestParseJournalWithComments(t *testing.T) {
 	if len(posts) != 1 {
 		t.Fatalf("posts = %d, want 1", len(posts))
 	}
-	if len(posts[0].Comments) != 1 {
-		t.Errorf("comment roots = %d, want 1", len(posts[0].Comments))
+	if n := CountComments(posts[0].Comments); n != 5 {
+		t.Errorf("comments = %d, want 5", n)
 	}
 }
 
@@ -757,11 +861,11 @@ func TestParseCommentsDownloadsImages(t *testing.T) {
 			w.Write([]byte("FAKE_PNG"))
 			return
 		}
-		// Flat-view comments page: one comment whose article embeds an image.
+		// __rpc_get_thread page: one comment whose article embeds an image.
 		// The image URL is built from r.Host so the handler needs no closure
 		// over the server URL.
 		imgURL := "http://" + r.Host + "/pic.png"
-		fmt.Fprintf(w, `<html><body><script>Site.page = {"replycount":1,"comments":[{"article":"look: <img src='%s'>","uname":"u1","dname":"User One","talkid":100,"dtalkid":1000,"parent":0,"level":1,"ctime":"January 1 2020, 12:00:00 UTC","ctime_ts":1577836800,"subject":"","userpic":"","deleted":0}]};</script></body></html>`, imgURL)
+		fmt.Fprint(w, threadJSON(1, fmt.Sprintf(`{"article":"look: <img src='%s'>","uname":"u1","dname":"User One","talkid":100,"dtalkid":1000,"level":1,"loaded":1,"ctime":"January 1 2020, 12:00:00 UTC","ctime_ts":1577836800,"deleted":0}`, imgURL)))
 	}))
 	defer srv.Close()
 
@@ -802,7 +906,7 @@ func TestParseCommentsTextSkipsImageDownload(t *testing.T) {
 			return
 		}
 		imgURL := "http://" + r.Host + "/pic.png"
-		fmt.Fprintf(w, `<html><body><script>Site.page = {"replycount":1,"comments":[{"article":"look: <img src='%s'>","uname":"u1","dname":"User One","talkid":100,"dtalkid":1000,"parent":0,"level":1,"ctime":"January 1 2020, 12:00:00 UTC","ctime_ts":1577836800,"subject":"","userpic":"","deleted":0}]};</script></body></html>`, imgURL)
+		fmt.Fprint(w, threadJSON(1, fmt.Sprintf(`{"article":"look: <img src='%s'>","uname":"u1","dname":"User One","talkid":100,"dtalkid":1000,"level":1,"loaded":1,"ctime":"January 1 2020, 12:00:00 UTC","ctime_ts":1577836800,"deleted":0}`, imgURL)))
 	}))
 	defer srv.Close()
 
