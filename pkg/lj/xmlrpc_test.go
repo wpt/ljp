@@ -193,6 +193,57 @@ func TestWalkPostIndexDisabled(t *testing.T) {
 	}
 }
 
+func TestFetchFullPostIndexUsesXMLRPC(t *testing.T) {
+	f := &fakeXMLRPC{journal: "testuser", posts: fakePosts(75)}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/interface/xmlrpc" {
+			f.ServeHTTP(w, r)
+			return
+		}
+		t.Errorf("archive page fetched despite a working XML-RPC index: %s", r.URL)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	client := newTestClient(srv.URL)
+	client.baseURL = srv.URL + "/%s"
+	client.xmlrpcURL = srv.URL + "/interface/xmlrpc"
+
+	ids, err := FetchFullPostIndex(context.Background(), client, "testuser")
+	if err != nil {
+		t.Fatalf("FetchFullPostIndex: %v", err)
+	}
+	if len(ids) != 75 || !slices.IsSorted(ids) || ids[0] != 256 {
+		t.Errorf("ids = %d entries (first %v), want 75 ascending from 256", len(ids), ids[:min(3, len(ids))])
+	}
+}
+
+func TestFetchFullPostIndexFallsBackToArchives(t *testing.T) {
+	f := &fakeXMLRPC{journal: "someoneelse"} // faults for testuser
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/interface/xmlrpc" {
+			f.ServeHTTP(w, r)
+			return
+		}
+		if r.URL.Path == "/testuser/2010/03/" {
+			fmt.Fprint(w, `<html><body><a href="/777.html">x</a></body></html>`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	client := newTestClient(srv.URL)
+	client.baseURL = srv.URL + "/%s"
+	client.xmlrpcURL = srv.URL + "/interface/xmlrpc"
+
+	ids, err := FetchFullPostIndex(context.Background(), client, "testuser")
+	if err != nil {
+		t.Fatalf("FetchFullPostIndex: %v", err)
+	}
+	if !slices.Equal(ids, []int{777}) {
+		t.Errorf("ids = %v, want [777] from the archive walk", ids)
+	}
+}
+
 func TestSetBaseURLDisablesXMLRPC(t *testing.T) {
 	c := NewClient()
 	if c.xmlrpcURL == "" {

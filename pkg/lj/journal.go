@@ -142,14 +142,26 @@ func FetchPostIndex(ctx context.Context, client *Client, user string) ([]int, er
 	return all, nil
 }
 
-// FetchFullPostIndex returns all post IDs by iterating monthly archive pages.
-// This catches old posts that FetchPostIndex misses due to LJ index page limits.
-// The current year is walked in full (not capped at the current month) so
-// future-dated pinned posts are also caught; empty/future months simply return
-// nothing. Unlike FetchMonthlyPostIndex, a failed month here is a logged
-// warning, not an error — losing one month of 300+ to a transient failure
-// shouldn't abort a whole-journal walk.
+// FetchFullPostIndex returns every public post ID of the journal, ascending.
+// Unlike FetchPostIndex it is exhaustive: it lists the journal via the XML-RPC
+// index (WalkPostIndex — ceil(posts/50) requests), and if that is disabled or
+// fails it walks the /YYYY/MM/ archive pages from 1999 instead (one request
+// per month, 300+ in all). In the archive walk the current year is covered in
+// full so future-dated pinned posts are caught, and a failed month is a logged
+// warning rather than an error — losing one month of 300+ to a transient
+// failure shouldn't abort a whole-journal walk (contrast FetchMonthlyPostIndex).
 func FetchFullPostIndex(ctx context.Context, client *Client, user string) ([]int, error) {
+	if client.xmlrpcURL != "" {
+		ids, err := fetchXMLRPCIndex(ctx, client, user)
+		if err == nil {
+			client.log().Info("xmlrpc index complete", "count", len(ids))
+			return ids, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		client.log().Warn("xmlrpc index failed, walking monthly archives instead", "user", user, "err", err)
+	}
 	return fetchMonthlyIndex(ctx, client, user, 1999, 1, time.Now().Year(), 12, false)
 }
 
