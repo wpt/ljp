@@ -249,4 +249,8 @@ func TestWritePost_ToFile(t *testing.T) {
 	if got.ID != 99 || got.Title != "t" {
 		t.Errorf("got %+v", got)
 	}
+	// Written via tmp + rename: no temp file may survive.
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Errorf("dir holds %d entries, want only out.json", len(entries))
+	}
 }

@@ -93,22 +93,15 @@ func writePost(post *lj.Post, output string, pretty bool, render bool) error {
 		return newJSONEncoder(os.Stdout, pretty).Encode(post)
 	}
 
-	f, err := os.Create(output)
-	if err != nil {
-		return fmt.Errorf("creating output file: %w", err)
-	}
-	var encErr error
-	if render {
-		encErr = lj.RenderPost(f, post)
-	} else {
-		encErr = newJSONEncoder(f, pretty).Encode(post)
-	}
-	closeErr := f.Close()
-	if encErr != nil {
-		return fmt.Errorf("writing %s: %w", output, encErr)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("closing %s: %w", output, closeErr)
+	// Atomic like the --dir writers: an interrupted run must not leave a
+	// truncated file in place of a previous good one.
+	if err := writeFileAtomic(output, func(w io.Writer) error {
+		if render {
+			return lj.RenderPost(w, post)
+		}
+		return newJSONEncoder(w, pretty).Encode(post)
+	}); err != nil {
+		return fmt.Errorf("writing %s: %w", output, err)
 	}
 	fmt.Fprintf(os.Stderr, "Written to %s\n", output)
 	return nil
