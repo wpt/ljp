@@ -180,13 +180,13 @@ func main() {
 
 	if *latest > 0 {
 		runLatest(ctx, client, user, *latest, *comments, *dir, *pretty, *render)
-		maybeWriteArchiveIndex(*render, *dir)
+		maybeWriteArchiveIndex(*render, *dir, user)
 		return
 	}
 
 	if *latestWithComments > 0 {
 		runLatestWithComments(ctx, client, user, *latestWithComments, *dir, *pretty, *render)
-		maybeWriteArchiveIndex(*render, *dir)
+		maybeWriteArchiveIndex(*render, *dir, user)
 		return
 	}
 
@@ -214,13 +214,13 @@ func main() {
 			exit(ctx, err)
 		}
 		runSelectionMode(ctx, client, user, sel, *comments, *dir, *pretty, *render)
-		maybeWriteArchiveIndex(*render, *dir)
+		maybeWriteArchiveIndex(*render, *dir, user)
 		return
 	}
 
 	if id == 0 {
 		runJournalMode(ctx, client, user, *comments, *dir, *pretty, *render)
-		maybeWriteArchiveIndex(*render, *dir)
+		maybeWriteArchiveIndex(*render, *dir, user)
 		return
 	}
 
@@ -248,7 +248,7 @@ func main() {
 		if err := onPost(post); err != nil {
 			exit(ctx, err)
 		}
-		maybeWriteArchiveIndex(*render, *dir)
+		maybeWriteArchiveIndex(*render, *dir, user)
 	} else if err := writePost(post, *output, *pretty, *render); err != nil {
 		exit(ctx, err)
 	}

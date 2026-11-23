@@ -17,11 +17,11 @@ import (
 // --render --dir archive. Styling mirrors pkg/lj/post.html so the archive
 // reads as one document set.
 var archiveIndexTmpl = template.Must(template.New("index").Parse(`<!DOCTYPE html>
-<html lang="en">
+<html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Archive ({{len .}} posts)</title>
+<title>{{.Journal}} — archive ({{len .Posts}} posts)</title>
 <style>
   body { max-width: 720px; margin: 2em auto; padding: 0 1em; font-family: Georgia, serif; line-height: 1.6; color: #222; }
   h1 { margin-bottom: 0.2em; }
@@ -34,10 +34,10 @@ var archiveIndexTmpl = template.Must(template.New("index").Parse(`<!DOCTYPE html
 </style>
 </head>
 <body>
-<h1>Archive</h1>
-<div class="count">{{len .}} posts, newest first</div>
+<h1>{{.Journal}}</h1>
+<div class="count">{{len .Posts}} posts, newest first</div>
 <ul>
-{{range .}}<li><a href="{{.File}}">{{.Title}}</a><span class="id">#{{.ID}}</span></li>
+{{range .Posts}}<li><a href="{{.File}}">{{.Title}}</a><span class="id">#{{.ID}}</span></li>
 {{end}}</ul>
 </body>
 </html>
@@ -53,14 +53,14 @@ type indexEntry struct {
 // run. Best-effort: the posts are already safely on disk, so an index failure
 // is a warning, not a fatal error. A dir that was never created (the run
 // matched zero posts) is a silent no-op, not a warning.
-func maybeWriteArchiveIndex(render bool, dir string) {
+func maybeWriteArchiveIndex(render bool, dir, journal string) {
 	if !render || dir == "" {
 		return
 	}
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
 		return
 	}
-	if err := writeArchiveIndex(dir); err != nil {
+	if err := writeArchiveIndex(dir, journal); err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: writing index.html: %v\n", err)
 		return
 	}
@@ -70,8 +70,8 @@ func maybeWriteArchiveIndex(render bool, dir string) {
 // writeArchiveIndex writes {dir}/index.html linking every {id}.html post page
 // in dir, newest (highest ID) first. It lists the whole directory, not just
 // the current run, so --resume runs keep prior posts in the index. Written
-// atomically (tmp + rename) like the post files.
-func writeArchiveIndex(dir string) error {
+// atomically (tmp + rename) like the post files. journal heads the page.
+func writeArchiveIndex(dir, journal string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
@@ -102,7 +102,10 @@ func writeArchiveIndex(dir string) error {
 	slices.SortFunc(posts, func(a, b indexEntry) int { return b.ID - a.ID })
 
 	return writeFileAtomic(filepath.Join(dir, "index.html"), func(w io.Writer) error {
-		return archiveIndexTmpl.Execute(w, posts)
+		return archiveIndexTmpl.Execute(w, struct {
+			Journal string
+			Posts   []indexEntry
+		}{journal, posts})
 	})
 }
 

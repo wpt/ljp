@@ -21,7 +21,7 @@ func TestWriteArchiveIndex(t *testing.T) {
 	write("007.html", `<!DOCTYPE html><html><head><title>Padded</title></head><body>x</body></html>`)
 	write("notes.txt", "not a post")
 
-	if err := writeArchiveIndex(dir); err != nil {
+	if err := writeArchiveIndex(dir, "news"); err != nil {
 		t.Fatalf("writeArchiveIndex: %v", err)
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "index.html"))
@@ -56,12 +56,15 @@ func TestWriteArchiveIndex(t *testing.T) {
 	if strings.Index(idx, "12.html") > strings.Index(idx, `"5.html"`) {
 		t.Errorf("posts not sorted newest-first: %s", idx)
 	}
+	if !strings.Contains(idx, "<h1>news</h1>") || !strings.Contains(idx, "<title>news — archive (3 posts)</title>") {
+		t.Errorf("index not headed by the journal name: %s", idx)
+	}
 	if !strings.Contains(idx, "3 posts") {
 		t.Errorf("want '3 posts' count, got: %s", idx)
 	}
 
 	// Regenerating over an existing index must not list index.html itself.
-	if err := writeArchiveIndex(dir); err != nil {
+	if err := writeArchiveIndex(dir, "news"); err != nil {
 		t.Fatalf("second writeArchiveIndex: %v", err)
 	}
 	data, _ = os.ReadFile(filepath.Join(dir, "index.html"))
@@ -79,7 +82,7 @@ func TestWriteArchiveIndexTitleFallback(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "7.html"), []byte("<html><body>no title</body></html>"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeArchiveIndex(dir); err != nil {
+	if err := writeArchiveIndex(dir, "news"); err != nil {
 		t.Fatalf("writeArchiveIndex: %v", err)
 	}
 	data, _ := os.ReadFile(filepath.Join(dir, "index.html"))
