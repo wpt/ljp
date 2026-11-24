@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -18,11 +18,13 @@
   /* cap nesting indent so deeply-threaded comments stay readable on mobile */
   .children .children .children .children .children .children .children { margin-left: 0; border-left: none; padding-left: 0; }
   .tags { color: #555; font-size: 0.9em; margin-top: 1em; }
+  .meta a, .comment .date a { color: inherit; }
+  .comment.deleted > .body { color: #999; font-style: italic; }
 </style>
 </head>
 <body>
 <h1>{{if .Title}}{{.Title}}{{else}}#{{.ID}}{{end}}</h1>
-<div class="meta">{{.Author}} &mdash; {{.Date}}</div>
+<div class="meta">{{.Author}} &mdash; {{.Date}}{{if .URL}} &middot; <a href="{{.URL}}">original</a>{{end}}</div>
 <div class="body">{{.Body | safeHTML}}</div>
 {{if .Tags}}<div class="tags">Tags: {{range $i, $t := .Tags}}{{if $i}}, {{end}}{{$t}}{{end}}</div>{{end}}
 {{if .Comments}}
@@ -34,10 +36,14 @@
 </body>
 </html>
 {{define "commentList"}}{{range .}}
-<div class="comment">
-  <span class="author">{{.Author}}</span> <span class="date">{{.Date}}</span>
+<div class="comment{{if .Deleted}} deleted{{end}}" id="t{{.ID}}">
+{{- if .Deleted}}
+  <div class="body">deleted comment</div>
+{{- else}}
+  <span class="author">{{.Author}}</span> <span class="date"><a href="#t{{.ID}}">{{.Date}}</a></span>
   {{if .Subject}}<div><em>{{.Subject}}</em></div>{{end}}
   <div class="body">{{.Body | safeHTML}}</div>
+{{- end}}
   {{if .Children}}<div class="children">{{template "commentList" .Children}}</div>{{end}}
 </div>
 {{end}}{{end}}

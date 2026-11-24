@@ -102,3 +102,34 @@ func TestRenderPost_TitleFallbackToID(t *testing.T) {
 		t.Errorf("expected #42 title fallback, got: %s", buf.String())
 	}
 }
+
+func TestRenderPost_LinksOriginalAndMarksDeleted(t *testing.T) {
+	post := &Post{
+		ID:    7,
+		URL:   "https://news.livejournal.com/7.html",
+		Title: "t",
+		Comments: []*Comment{
+			{ID: 70, Deleted: true, Author: "ghost", Children: []*Comment{{ID: 71, Author: "alive", Body: "reply"}}},
+		},
+	}
+	var buf bytes.Buffer
+	if err := RenderPost(&buf, post); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, `<a href="https://news.livejournal.com/7.html">original</a>`) {
+		t.Errorf("no link to the original post: %s", out)
+	}
+	if !strings.Contains(out, `class="comment deleted" id="t70"`) || !strings.Contains(out, "deleted comment") {
+		t.Errorf("deleted placeholder not marked: %s", out)
+	}
+	if strings.Contains(out, "ghost") {
+		t.Errorf("deleted comment rendered its author: %s", out)
+	}
+	if !strings.Contains(out, `id="t71"`) || !strings.Contains(out, "Comments (1)") {
+		t.Errorf("live reply under placeholder missing or miscounted: %s", out)
+	}
+	if strings.Contains(out, `lang="en"`) {
+		t.Error("page claims English regardless of the journal's language")
+	}
+}
