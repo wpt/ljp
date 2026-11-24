@@ -13,7 +13,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/wpt/ljp/pkg/lj"
 )
@@ -25,6 +28,16 @@ type fakeLJServer struct {
 	postIDs      []int       // chronological order (oldest first)
 	commentsByID map[int]int // id -> number of comments to synthesize
 	httpServer   *httptest.Server
+
+	mu       sync.Mutex
+	requests []string // "METHOD path?query" of every request, for assertions
+}
+
+// requested reports whether any request matched pred.
+func (f *fakeLJServer) requested(pred func(string) bool) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.ContainsFunc(f.requests, pred)
 }
 
 func newFakeLJServer(postIDs []int, commentsByID map[int]int) *fakeLJServer {
@@ -41,6 +54,50 @@ func (f *fakeLJServer) baseURLTemplate() string { return f.httpServer.URL + "/%s
 
 func (f *fakeLJServer) handle(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	f.mu.Lock()
+	f.requests = append(f.requests, r.Method+" "+r.URL.RequestURI())
+	f.mu.Unlock()
+
+	// XML-RPC getevents lastn: newest first, one hour apart, exact reply_count,
+	// beforedate exclusive. Pages of 50 like LJ.
+	if r.URL.Path == "/interface/xmlrpc" {
+		body, _ := io.ReadAll(r.Body)
+		before := ""
+		if m := regexp.MustCompile(`<name>beforedate</name><value><string>([^<]*)<`).FindSubmatch(body); m != nil {
+			before = string(m[1])
+		}
+		fmt.Fprint(w, `<?xml version="1.0"?><methodResponse><params><param><value><struct><member><name>events</name><value><array><data>`)
+		n := 0
+		for i := len(f.postIDs) - 1; i >= 0 && n < 50; i-- {
+			id := f.postIDs[i]
+			ts := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(id) * time.Hour).Format("2006-01-02 15:04:05")
+			if before != "" && ts >= before {
+				continue
+			}
+			n++
+			fmt.Fprintf(w, `<value><struct><member><name>ditemid</name><value><int>%d</int></value></member><member><name>eventtime</name><value><string>%s</string></value></member><member><name>reply_count</name><value><int>%d</int></value></member></struct></value>`, id, ts, f.commentsByID[id])
+		}
+		fmt.Fprint(w, `</data></array></value></member></struct></value></param></params></methodResponse>`)
+		return
+	}
+
+	// __rpc_get_thread: the post's comments, each replying to the previous one.
+	if strings.HasSuffix(r.URL.Path, "/__rpc_get_thread") {
+		id, _ := strconv.Atoi(q.Get("itemid"))
+		n := f.commentsByID[id]
+		var items []string
+		for i := 1; i <= n; i++ {
+			parent := ""
+			if i > 1 {
+				parent = fmt.Sprintf(`"parent":%d,`, 1000+i-1)
+			}
+			items = append(items, fmt.Sprintf(
+				`{"article":"comment %d","uname":"u%d","dname":"User %d","talkid":%d,"dtalkid":%d,%s"level":%d,"loaded":1,"deleted":0,"ctime":"January 1 2020, 12:00:00 UTC","ctime_ts":1577880000}`,
+				i, i, i, 100+i, 1000+i, parent, i))
+		}
+		fmt.Fprintf(w, `{"replycount":%d,"comments":[%s]}`, n, strings.Join(items, ","))
+		return
+	}
 
 	// ?skip=N — index page in newest-first order (LJ ordering).
 	if skip := q.Get("skip"); skip != "" {
@@ -96,7 +153,7 @@ func (f *fakeLJServer) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Post page.
+	// Post page, with the Site.page reply count real post pages carry.
 	idStr := strings.TrimSuffix(filepath.Base(r.URL.Path), ".html")
 	id, _ := strconv.Atoi(idStr)
 	fmt.Fprintf(w, `<html><head>
@@ -107,14 +164,30 @@ func (f *fakeLJServer) handle(w http.ResponseWriter, r *http.Request) {
 <div class="aentry-post__text aentry-post__text--view">
 <p>Body of %d</p>
 </div>
-</body></html>`, id, id, id)
+<script>Site.page = {"replycount":%d,"comments":[]};</script>
+</body></html>`, id, id, id, f.commentsByID[id])
 }
 
+// newOrchestratorClient talks to srv with the XML-RPC index disabled, which
+// exercises the journal-page fallbacks; see newXMLRPCOrchestratorClient.
 func newOrchestratorClient(srv *fakeLJServer) *lj.Client {
 	c := lj.NewClient()
 	c.SetBaseURL(srv.baseURLTemplate())
 	c.SetConcurrency(2)
 	return c
+}
+
+// newXMLRPCOrchestratorClient is newOrchestratorClient with srv's XML-RPC
+// endpoint enabled — the default path against real LiveJournal.
+func newXMLRPCOrchestratorClient(srv *fakeLJServer) *lj.Client {
+	c := newOrchestratorClient(srv)
+	c.SetXMLRPCURL(srv.httpServer.URL + "/interface/xmlrpc")
+	return c
+}
+
+// isIndexPage matches requests for the ?skip= index or monthly archives.
+func isIndexPage(req string) bool {
+	return strings.Contains(req, "?skip=") || regexp.MustCompile(`^GET /\w+/\d{4}/\d{2}/`).MatchString(req)
 }
 
 // captureStderr redirects os.Stderr for the duration of fn so the orchestrator
@@ -629,5 +702,110 @@ func TestRunSelectionMode_DateRangeSingleMissingIsWarning(t *testing.T) {
 	entries, _ := os.ReadDir(dir)
 	if len(entries) != 0 {
 		t.Errorf("no files should be written, got %d", len(entries))
+	}
+}
+
+// jsonIDs lists the post IDs saved as {id}.json in dir.
+func jsonIDs(t *testing.T, dir string) map[int]bool {
+	t.Helper()
+	entries, _ := os.ReadDir(dir)
+	got := map[int]bool{}
+	for _, e := range entries {
+		if id, err := strconv.Atoi(strings.TrimSuffix(e.Name(), ".json")); err == nil && filepath.Ext(e.Name()) == ".json" {
+			got[id] = true
+		}
+	}
+	return got
+}
+
+// TestRunLatestWithCommentsXMLRPC: the XML-RPC index carries reply counts, so
+// zero-comment posts are never requested at all, and no index page is walked.
+func TestRunLatestWithCommentsXMLRPC(t *testing.T) {
+	srv := newFakeLJServer([]int{1, 2, 3, 4, 5}, map[int]int{3: 1, 5: 2})
+	defer srv.Close()
+	dir := t.TempDir()
+	client := newXMLRPCOrchestratorClient(srv)
+
+	stderr := captureStderr(t, func() {
+		runLatestWithComments(context.Background(), client, "testuser", 2, dir, false, false)
+	})
+
+	if got := jsonIDs(t, dir); len(got) != 2 || !got[3] || !got[5] {
+		t.Errorf("got %v, want {3, 5} (stderr: %s)", got, stderr)
+	}
+	for _, id := range []int{1, 2, 4} {
+		if srv.requested(func(r string) bool { return strings.HasPrefix(r, fmt.Sprintf("GET /testuser/%d.html", id)) }) {
+			t.Errorf("zero-reply post %d was fetched", id)
+		}
+	}
+	if srv.requested(isIndexPage) {
+		t.Errorf("index pages walked despite XML-RPC: %v", srv.requests)
+	}
+	// Post 5's two comments are a reply chain: the tree must be nested.
+	p := quietJSONUnmarshal(t, filepath.Join(dir, "5.json"))
+	if len(p.Comments) != 1 || len(p.Comments[0].Children) != 1 {
+		t.Errorf("post 5 comments not threaded: %+v", p.Comments)
+	}
+}
+
+// TestRunLatestXMLRPC: --latest N reads just the newest page of the XML-RPC
+// index — no index pages, no FindFirstPostID probes.
+func TestRunLatestXMLRPC(t *testing.T) {
+	srv := newFakeLJServer([]int{1, 2, 3, 4, 5}, nil)
+	defer srv.Close()
+	dir := t.TempDir()
+	client := newXMLRPCOrchestratorClient(srv)
+	client.SkipIDs = map[int]bool{5: true} // --resume: counts toward N
+
+	stderr := captureStderr(t, func() {
+		runLatest(context.Background(), client, "testuser", 2, false, dir, false, false)
+	})
+
+	if got := jsonIDs(t, dir); len(got) != 1 || !got[4] {
+		t.Errorf("got %v, want {4} (stderr: %s)", got, stderr)
+	}
+	if srv.requested(isIndexPage) || srv.requested(func(r string) bool { return strings.HasPrefix(r, "HEAD ") }) {
+		t.Errorf("index pages or HEAD probes despite XML-RPC: %v", srv.requests)
+	}
+}
+
+// TestPostIndexXMLRPC: ordinals and --count get the exhaustive XML-RPC list,
+// ascending; without XML-RPC the ?skip= index stands in, flagged incomplete.
+func TestPostIndexXMLRPC(t *testing.T) {
+	srv := newFakeLJServer([]int{10, 20, 30}, nil)
+	defer srv.Close()
+
+	ids, complete, err := postIndex(context.Background(), newXMLRPCOrchestratorClient(srv), "testuser")
+	if err != nil || !complete || !slices.Equal(ids, []int{10, 20, 30}) {
+		t.Errorf("xmlrpc: ids=%v complete=%v err=%v", ids, complete, err)
+	}
+	ids, complete, err = postIndex(context.Background(), newOrchestratorClient(srv), "testuser")
+	if err != nil || complete || !slices.Equal(ids, []int{10, 20, 30}) {
+		t.Errorf("fallback: ids=%v complete=%v err=%v", ids, complete, err)
+	}
+}
+
+// TestFetchAndWriteSkipsCommentsForNoReplies: a post page reporting zero
+// replies costs no comment request.
+func TestFetchAndWriteSkipsCommentsForNoReplies(t *testing.T) {
+	srv := newFakeLJServer([]int{1, 2}, map[int]int{2: 1})
+	defer srv.Close()
+	dir := t.TempDir()
+	client := newOrchestratorClient(srv)
+
+	captureStderr(t, func() {
+		runParallel(context.Background(), client, "testuser", []int{1, 2}, true, dir, false, false)
+	})
+
+	isComments := func(id int) func(string) bool {
+		return func(r string) bool {
+			return strings.Contains(r, "__rpc_get_thread") && strings.Contains(r, fmt.Sprintf("itemid=%d&", id))
+		}
+	}
+	if srv.requested(isComments(1)) {
+		t.Error("comments requested for a post with no replies")
+	}
+	if !srv.requested(isComments(2)) {
+		t.Error("comments not requested for a post with replies")
 	}
 }

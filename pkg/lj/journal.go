@@ -324,7 +324,7 @@ func ParseJournal(ctx context.Context, client *Client, user string, comments boo
 			return nil
 		}
 
-		if comments {
+		if comments && !post.NoReplies() {
 			post.Comments, err = ParseComments(ctx, client, user, id)
 			if err != nil {
 				log.Warn("comments fetch failed", "id", id, "err", err)

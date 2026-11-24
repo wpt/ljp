@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -170,9 +171,12 @@ func main() {
 	}
 
 	if *count {
-		index, err := lj.FetchPostIndex(ctx, client, user)
+		index, complete, err := postIndex(ctx, client, user)
 		if err != nil {
 			exit(ctx, err)
+		}
+		if !complete {
+			fmt.Fprintf(os.Stderr, "Note: counted from the journal's index pages, which LJ truncates on large journals\n")
 		}
 		fmt.Println(len(index))
 		return
@@ -230,7 +234,7 @@ func main() {
 		exit(ctx, fmt.Errorf("fetching post: %w", err))
 	}
 
-	if *comments {
+	if *comments && !post.NoReplies() {
 		fmt.Fprintf(os.Stderr, "Fetching comments...\n")
 		post.Comments, err = lj.ParseComments(ctx, client, user, id)
 		if err != nil {
@@ -291,6 +295,35 @@ func imagesRefFor(images, dir, output string) string {
 	return rel
 }
 
+// postIndex returns the journal's post IDs, ascending, and whether the list
+// is known to be complete. The XML-RPC index is exhaustive and costs one
+// request per 50 posts; when it is unavailable the fast ?skip= index pages
+// stand in, which LJ truncates on large journals (oldest posts missing).
+func postIndex(ctx context.Context, client *lj.Client, user string) (ids []int, complete bool, err error) {
+	err = lj.WalkPostIndex(ctx, client, user, func(m lj.PostMeta) bool {
+		ids = append(ids, m.ID)
+		return true
+	})
+	if err == nil {
+		slices.Sort(ids)
+		return ids, true, nil
+	}
+	if ctx.Err() != nil {
+		return nil, false, ctx.Err()
+	}
+	warnNoXMLRPC(err)
+	ids, err = lj.FetchPostIndex(ctx, client, user)
+	return ids, false, err
+}
+
+// warnNoXMLRPC reports a failed XML-RPC index before a fallback. Silent when
+// XML-RPC was disabled on purpose (lj.ErrNoXMLRPC).
+func warnNoXMLRPC(err error) {
+	if !errors.Is(err, lj.ErrNoXMLRPC) {
+		fmt.Fprintf(os.Stderr, "Warning: XML-RPC index unavailable (%v); falling back to journal pages\n", err)
+	}
+}
+
 // indexIsComplete reports whether the fast ?skip= index already reaches the
 // journal's oldest surviving post, verified with FindFirstPostID's HEAD
 // probes (a few dozen requests — far cheaper than the 300+-page monthly
@@ -309,33 +342,24 @@ func indexIsComplete(ctx context.Context, client *lj.Client, user string, index 
 // rather than pulling older posts in to replace them.
 func runLatest(ctx context.Context, client *lj.Client, user string, n int, comments bool, dir string, pretty bool, render bool) {
 	fmt.Fprintf(os.Stderr, "Building post index...\n")
-	index, err := lj.FetchPostIndex(ctx, client, user)
+	var ids []int // newest first
+	err := lj.WalkPostIndex(ctx, client, user, func(m lj.PostMeta) bool {
+		ids = append(ids, m.ID)
+		return len(ids) < n
+	})
 	if err != nil {
-		exit(ctx, err)
-	}
-	// The ?skip= index is capped by LJ and truncates the *oldest* posts, so
-	// the newest N are always present while N <= len(index). Beyond that,
-	// first verify completeness cheaply — a genuinely small journal shouldn't
-	// pay for the exhaustive monthly walk — then fall back to it.
-	if n > len(index) && !indexIsComplete(ctx, client, user, index) {
-		fmt.Fprintf(os.Stderr, "Index holds only %d posts and may be truncated; building full index...\n", len(index))
-		index, err = lj.FetchFullPostIndex(ctx, client, user)
-		if err != nil {
-			exit(ctx, err)
+		if ctx.Err() != nil {
+			exit(ctx, ctx.Err())
 		}
+		warnNoXMLRPC(err)
+		ids = latestFromIndexPages(ctx, client, user, n)
 	}
-	if len(index) == 0 {
+	if len(ids) == 0 {
 		fmt.Fprintf(os.Stderr, "No posts found\n")
 		return
 	}
-	if n > len(index) {
-		fmt.Fprintf(os.Stderr, "Journal has only %d posts (requested %d)\n", len(index), n)
-		n = len(index)
-	}
-	// index is sorted ascending; take the top N, newest first.
-	ids := make([]int, 0, n)
-	for i := len(index) - 1; i >= len(index)-n; i-- {
-		ids = append(ids, index[i])
+	if len(ids) < n {
+		fmt.Fprintf(os.Stderr, "Journal has only %d posts (requested %d)\n", len(ids), n)
 	}
 	ids = filterSkipped(ids, client.SkipIDs)
 	if len(ids) == 0 {
@@ -343,6 +367,31 @@ func runLatest(ctx context.Context, client *lj.Client, user string, n int, comme
 	}
 	fmt.Fprintf(os.Stderr, "Fetching %d posts...\n", len(ids))
 	runParallel(ctx, client, user, ids, comments, dir, pretty, render)
+}
+
+// latestFromIndexPages is runLatest without XML-RPC: the N highest IDs from
+// the ?skip= index, newest first. That index is capped by LJ and truncates the
+// *oldest* posts, so the newest N are always present while N <= len(index).
+// Beyond that, completeness is first verified cheaply — a genuinely small
+// journal shouldn't pay for the exhaustive monthly walk — then the walk runs.
+func latestFromIndexPages(ctx context.Context, client *lj.Client, user string, n int) []int {
+	index, err := lj.FetchPostIndex(ctx, client, user)
+	if err != nil {
+		exit(ctx, err)
+	}
+	if n > len(index) && !indexIsComplete(ctx, client, user, index) {
+		fmt.Fprintf(os.Stderr, "Index holds only %d posts and may be truncated; building full index...\n", len(index))
+		index, err = lj.FetchFullPostIndex(ctx, client, user)
+		if err != nil {
+			exit(ctx, err)
+		}
+	}
+	n = min(n, len(index))
+	ids := make([]int, 0, n)
+	for i := len(index) - 1; i >= len(index)-n; i-- {
+		ids = append(ids, index[i])
+	}
+	return ids
 }
 
 func runSelectionMode(ctx context.Context, client *lj.Client, user string, sel *selector, comments bool, dir string, pretty bool, render bool) {
@@ -356,9 +405,11 @@ func runSelectionMode(ctx context.Context, client *lj.Client, user string, sel *
 		return
 	}
 
-	fmt.Fprintf(os.Stderr, "Fetching %d posts...\n", len(ids))
-
 	filtered := filterSkipped(ids, client.SkipIDs)
+	if len(filtered) == 0 {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "Fetching %d posts...\n", len(filtered))
 
 	if len(filtered) > 1 {
 		runParallel(ctx, client, user, filtered, comments, dir, pretty, render)
@@ -383,27 +434,58 @@ func runSelectionMode(ctx context.Context, client *lj.Client, user string, sel *
 }
 
 func runLatestWithComments(ctx context.Context, client *lj.Client, user string, n int, dir string, pretty bool, render bool) {
+	onPost, err := makeSyncPostWriter(dir, pretty, render)
+	if err != nil {
+		exit(ctx, err)
+	}
+	h := &commentHunter{ctx: ctx, client: client, user: user, n: n, onPost: onPost}
+
+	// The XML-RPC index carries exact reply counts, so posts without comments
+	// are never fetched at all.
+	fmt.Fprintf(os.Stderr, "Walking post index...\n")
+	listed := 0
+	err = lj.WalkPostIndex(ctx, client, user, func(m lj.PostMeta) bool {
+		listed++
+		return m.ReplyCount == 0 || h.offer(m.ID)
+	})
+	switch {
+	case err == nil:
+		h.flush()
+	case ctx.Err() != nil:
+		exit(ctx, ctx.Err())
+	case listed > 0:
+		exit(ctx, err) // failed mid-walk, after posts may already be written
+	default:
+		warnNoXMLRPC(err)
+		latestWithCommentsFromIndexPages(h)
+	}
+
+	// Distinguish "walked the whole journal, came up short" from "interrupted":
+	// a signal-cancelled context must exit 130, not report a benign shortfall.
+	if ctx.Err() != nil {
+		exit(ctx, ctx.Err())
+	}
+	if h.found < n {
+		fmt.Fprintf(os.Stderr, "Only found %d posts with comments (requested %d)\n", h.found, n)
+	}
+}
+
+// latestWithCommentsFromIndexPages is the no-XML-RPC path: walk the ?skip=
+// index newest→oldest, and if it runs dry short of the target while being
+// truncated (indexIsComplete), continue over the older tail from the monthly
+// archives — the same depth runLatest reaches.
+func latestWithCommentsFromIndexPages(h *commentHunter) {
+	ctx, client, user := h.ctx, h.client, h.user
 	fmt.Fprintf(os.Stderr, "Building post index...\n")
 	index, err := lj.FetchPostIndex(ctx, client, user)
 	if err != nil {
 		exit(ctx, err)
 	}
 	if len(index) == 0 {
-		fmt.Fprintf(os.Stderr, "No posts found\n")
 		return
 	}
-
-	onPost, err := makeSyncPostWriter(dir, pretty, render)
-	if err != nil {
-		exit(ctx, err)
-	}
-	found := fetchNewestWithComments(ctx, client, user, index, n, 0, onPost)
-
-	// The ?skip= index truncates the oldest posts on large journals. If the
-	// target wasn't met, verify completeness cheaply and continue the same
-	// walk over the truncated tail via the monthly archives — mirroring the
-	// fallback runLatest has, so the two --latest* modes agree on depth.
-	if found < n && ctx.Err() == nil && !indexIsComplete(ctx, client, user, index) {
+	h.offerNewestFirst(index)
+	if h.found < h.n && ctx.Err() == nil && !indexIsComplete(ctx, client, user, index) {
 		fmt.Fprintf(os.Stderr, "Fast index exhausted at %d posts; walking monthly archives for older posts...\n", len(index))
 		full, err := lj.FetchFullPostIndex(ctx, client, user)
 		if err != nil {
@@ -415,98 +497,101 @@ func runLatestWithComments(ctx context.Context, client *lj.Client, user string, 
 				older = append(older, id)
 			}
 		}
-		if len(older) > 0 {
-			found = fetchNewestWithComments(ctx, client, user, older, n, found, onPost)
-		}
-	}
-
-	// Distinguish "walked the whole journal, came up short" from "interrupted":
-	// a signal-cancelled context must exit 130, not report a benign shortfall.
-	if ctx.Err() != nil {
-		exit(ctx, ctx.Err())
-	}
-	if found < n {
-		fmt.Fprintf(os.Stderr, "Only found %d posts with comments (requested %d)\n", found, n)
+		h.offerNewestFirst(older)
 	}
 }
 
-// fetchNewestWithComments walks ids (ascending) newest→oldest in batches,
-// fetching post+comments in parallel inside a batch, then processing
-// completions in newest-first order so --resume counts and the "stop at N"
-// cutoff stay deterministic. Posts with at least one comment are written via
-// onPost and counted; found is the running total, returned updated.
-func fetchNewestWithComments(ctx context.Context, client *lj.Client, user string, index []int, n, found int, onPost func(*lj.Post) error) int {
-	batchSize := max(1, client.HTTPConcurrency)
-	for i := len(index) - 1; i >= 0 && found < n; {
-		if ctx.Err() != nil {
+// commentHunter collects the N newest posts that have comments. Candidates
+// are offered newest first and fetched (post + comments) in parallel batches
+// of HTTPConcurrency; each batch is then processed in offer order, so the
+// "stop at N" cutoff and --resume counting stay deterministic despite the
+// fan-out. A batch overfetches on purpose so small N still runs in parallel;
+// with the XML-RPC index the candidates are already known to have replies, so
+// the overfetch is at most one batch past the target. Known cost: with
+// --images, images of fetched-but-unused posts stay in the images dir.
+type commentHunter struct {
+	ctx    context.Context
+	client *lj.Client
+	user   string
+	n      int
+	found  int
+	onPost func(*lj.Post) error
+	batch  []int
+}
+
+// offer queues a candidate and reports whether more are wanted. A post
+// already on disk (--resume) counts toward the target without a refetch.
+func (h *commentHunter) offer(id int) bool {
+	if h.found >= h.n || h.ctx.Err() != nil {
+		return false
+	}
+	if h.client.SkipIDs[id] {
+		h.found++
+		return h.found < h.n
+	}
+	h.batch = append(h.batch, id)
+	if len(h.batch) >= max(1, h.client.HTTPConcurrency) {
+		h.flush()
+	}
+	return h.found < h.n && h.ctx.Err() == nil
+}
+
+// offerNewestFirst offers an ascending index from its newest end, then
+// flushes the last partial batch.
+func (h *commentHunter) offerNewestFirst(index []int) {
+	for i := len(index) - 1; i >= 0; i-- {
+		if !h.offer(index[i]) {
 			break
 		}
+	}
+	h.flush()
+}
 
-		// Collect up to batchSize candidate IDs, skipping resume-counted ones up-front.
-		type slot struct {
-			id   int
-			post *lj.Post // nil until fetched successfully
-		}
-		var batch []slot
-		// Collect a full concurrency-wide batch even when few posts remain to be
-		// found, so the fan-out stays parallel for small N. We overfetch on
-		// purpose (many posts have zero comments and don't count); the only stop
-		// is the target being met via already-present (resume-skipped) posts.
-		for len(batch) < batchSize && i >= 0 && found < n {
-			id := index[i]
-			i--
-			if client.SkipIDs[id] {
-				// Already present on disk — count toward target without refetch.
-				// Resume summary was printed once at startup; no per-id chatter.
-				found++
-				continue
+// flush fetches the queued batch and writes, in queue order, each post that
+// has at least one comment, until the target is met.
+func (h *commentHunter) flush() {
+	batch := h.batch
+	h.batch = nil
+	if len(batch) == 0 || h.ctx.Err() != nil {
+		return
+	}
+	posts := make([]*lj.Post, len(batch)) // nil: failed, or no comments
+	eg, ectx := errgroup.WithContext(h.ctx)
+	eg.SetLimit(max(1, h.client.HTTPConcurrency))
+	for j, id := range batch {
+		eg.Go(func() error {
+			post, err := lj.ParsePost(ectx, h.client, h.user, id)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: post %d: %v\n", id, err)
+				return nil
 			}
-			batch = append(batch, slot{id: id})
+			if post.NoReplies() {
+				return nil
+			}
+			post.Comments, err = lj.ParseComments(ectx, h.client, h.user, id)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: comments for %d: %v\n", id, err)
+				return nil
+			}
+			posts[j] = post
+			return nil
+		})
+	}
+	_ = eg.Wait()
+
+	for _, post := range posts {
+		if h.found >= h.n {
+			break
 		}
-		if len(batch) == 0 {
+		if post == nil || len(post.Comments) == 0 {
 			continue
 		}
-
-		eg, ectx := errgroup.WithContext(ctx)
-		eg.SetLimit(batchSize)
-		for j := range batch {
-			eg.Go(func() error {
-				id := batch[j].id
-				post, err := lj.ParsePost(ectx, client, user, id)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "Warning: post %d: %v\n", id, err)
-					return nil
-				}
-				// Always fetch comments — cheap (single empty page) when none exist.
-				post.Comments, err = lj.ParseComments(ectx, client, user, id)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "Warning: comments for %d: %v\n", id, err)
-				}
-				batch[j].post = post
-				return nil
-			})
+		if err := h.onPost(post); err != nil {
+			exit(h.ctx, fmt.Errorf("writing post %d: %w", post.ID, err))
 		}
-		_ = eg.Wait()
-
-		// Process in newest-first order.
-		for _, s := range batch {
-			if found >= n {
-				break
-			}
-			if s.post == nil {
-				continue
-			}
-			if len(s.post.Comments) == 0 {
-				continue
-			}
-			if err := onPost(s.post); err != nil {
-				exit(ctx, fmt.Errorf("writing post %d: %w", s.id, err))
-			}
-			found++
-			fmt.Fprintf(os.Stderr, "Progress: %d/%d (post %d, %d comments)\n", found, n, s.id, lj.CountComments(s.post.Comments))
-		}
+		h.found++
+		fmt.Fprintf(os.Stderr, "Progress: %d/%d (post %d, %d comments)\n", h.found, h.n, post.ID, lj.CountComments(post.Comments))
 	}
-	return found
 }
 
 func runJournalMode(ctx context.Context, client *lj.Client, user string, comments bool, dir string, pretty bool, render bool) {
@@ -538,7 +623,7 @@ func fetchAndWrite(ctx context.Context, client *lj.Client, user string, id int, 
 		return nil // skip post, not fatal
 	}
 
-	if comments {
+	if comments && !post.NoReplies() {
 		post.Comments, err = lj.ParseComments(ctx, client, user, id)
 		if err != nil {
 			if ctx.Err() != nil {
