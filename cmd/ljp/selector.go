@@ -164,9 +164,12 @@ func resolveLJIDs(ctx context.Context, client *lj.Client, user string, sel *sele
 		return ids, nil
 	case selOrdinalList, selOrdinalRange:
 		fmt.Fprintf(os.Stderr, "Building post index...\n")
-		index, err := lj.FetchPostIndex(ctx, client, user)
+		index, complete, err := postIndex(ctx, client, user)
 		if err != nil {
 			return nil, err
+		}
+		if !complete {
+			fmt.Fprintf(os.Stderr, "Warning: ordinals count from the journal's index pages, which LJ truncates on large journals — #1 may not be the oldest post\n")
 		}
 		if sel.kind == selOrdinalRange {
 			from, to := sel.ordinals[0], sel.ordinals[1] // from >= 1, enforced at parse time

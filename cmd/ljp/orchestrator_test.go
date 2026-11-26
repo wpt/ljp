@@ -809,3 +809,25 @@ func TestFetchAndWriteSkipsCommentsForNoReplies(t *testing.T) {
 		t.Error("comments not requested for a post with replies")
 	}
 }
+
+// TestResolveOrdinalsUseXMLRPC checks that ordinals use the full index.
+func TestResolveOrdinalsUseXMLRPC(t *testing.T) {
+	srv := newFakeLJServer([]int{10, 20, 30, 40}, nil)
+	defer srv.Close()
+	client := newXMLRPCOrchestratorClient(srv)
+
+	sel, err := parseSelector("1,3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []int
+	captureStderr(t, func() {
+		ids, err = resolveLJIDs(context.Background(), client, "testuser", sel)
+	})
+	if err != nil || !slices.Equal(ids, []int{10, 30}) {
+		t.Errorf("ids = %v, err = %v; want [10 30]", ids, err)
+	}
+	if srv.requested(isIndexPage) {
+		t.Errorf("index pages walked despite XML-RPC: %v", srv.requests)
+	}
+}
