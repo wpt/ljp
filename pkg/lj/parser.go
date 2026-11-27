@@ -19,7 +19,6 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-
 var (
 	// postLinkRe matches a post-id .html segment, anchored on .html$ (with
 	// optional ? query) so /tag/foo.html and bare /N stop matching. Cross-journal

@@ -4,12 +4,11 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/wpt/ljp/pkg/lj.svg)](https://pkg.go.dev/github.com/wpt/ljp/pkg/lj)
 [![Go Report Card](https://goreportcard.com/badge/github.com/wpt/ljp)](https://goreportcard.com/report/github.com/wpt/ljp)
 
-Archive public LiveJournal journals — posts, threaded comments, and inline images — to local JSON or browsable HTML. No login required. Resumable. Fetches in parallel (30 connections by default). Useful for backing up a journal before deletion, offline reading, or text analysis.
+Archive public LiveJournal journals — posts, full comment threads, and inline
+images — to JSON, Markdown, plain text, or a browsable offline HTML archive.
+No login required. Resumable.
 
-Ships a CLI plus a Go library:
-
-- **`ljp`** — fetcher / CLI
-- **`pkg/lj`** — the underlying library
+Ships as a CLI (`ljp`) and a Go library (`pkg/lj`).
 
 ## Install
 
@@ -17,91 +16,79 @@ Ships a CLI plus a Go library:
 go install github.com/wpt/ljp/cmd/ljp@latest
 ```
 
-Or grab a prebuilt binary from the [Releases page](https://github.com/wpt/ljp/releases) (linux/darwin/windows on amd64/arm64).
+Or grab a prebuilt binary from the [Releases page](https://github.com/wpt/ljp/releases)
+(linux/darwin/windows on amd64/arm64).
 
-## Usage
+## Quick start
 
-In examples below, `news` is a LiveJournal username (the official news journal) — substitute any public journal.
+`news` below is a LiveJournal username — substitute any public journal.
 
 ```bash
-# Single post (by ID or URL)
-ljp news/166511
-ljp https://news.livejournal.com/166511.html
-ljp https://users.livejournal.com/_user_/12345.html   # underscore usernames
-
-# With comments, saved to a file
+# One post with its comments, as JSON
 ljp --comments -o post.json news/166511
 
-# Entire journal (JSONL to stdout)
-ljp news
+# A whole journal as a browsable offline archive: one page per post with
+# threaded comments, images saved locally, and an index.html table of contents
+ljp --render --comments --images ./archive/img --dir ./archive/posts news
 
-# Post selection (ordinal: 1 = oldest)
-ljp news 1-10                    # first 10 posts
-ljp news 1,5,100                 # specific posts
-ljp news @166511                 # by LJ ID
-ljp news @256,@166511            # multiple LJ IDs
-ljp news @256-@100000            # LJ ID range
-ljp news 2019/05                 # one month (archive pages)
-ljp news 2019/01-2020/06         # month range
-
-# Journal info
-ljp --count news                 # indexable post count
-ljp --first news                 # oldest post (exponential + binary search)
-ljp --last news                  # newest post
-
-# Bulk archive — typical workflow
-ljp --comments --images ./img --dir ./posts news     # posts + comments + local images
-ljp --resume   --dir ./posts news                    # resume an interrupted run
-ljp --latest 5 --dir ./posts news                    # 5 newest posts
-ljp --latest-with-comments 5 --dir ./posts news      # 5 newest posts that have replies
-ljp --concurrency 10 --dir ./posts news              # gentler parallelism (default 30)
-
-# Format & images
-ljp --format markdown news/166511                    # body as Markdown
-ljp --format text news/166511                        # body as plain text
-ljp --images ./img news/166511                       # download images, rewrite <img src>
-
-# Render as a styled, self-contained HTML page with threaded comments
-ljp --render --comments -o post.html news/166511
-ljp --render --comments --dir ./posts news           # one {id}.html per post + index.html
-
-# Verbose (debug) logging to stderr
-ljp -v news/166511
+# Same command again after an interruption: skip what's already saved
+ljp --resume --render --comments --images ./archive/img --dir ./archive/posts news
 ```
 
-### Flags
+Open `archive/posts/index.html` in a browser. Image links are relative to the
+post files, so the archive keeps working when moved or copied elsewhere.
 
-| Flag | Description |
-|------|-------------|
-| `--comments` | Include comments |
-| `--count` | Show indexable post count and exit |
-| `--first` | Fetch the oldest post (HEAD-probe + binary search) |
-| `--last` | Fetch the newest post |
-| `--latest <N>` | Fetch the N newest posts |
-| `--latest-with-comments <N>` | Fetch the N newest posts that have at least one comment |
-| `--format html\|markdown\|text` | Body format, applied to post and comment bodies (default: html) |
-| `--images <dir>` | Download images (from post and comment bodies) to directory and rewrite `<img src>` to local paths |
-| `--render` | Output as a self-contained HTML page (use with `-o` or `--dir`; with `--dir` also writes an `index.html` table of contents) |
-| `--resume` | Skip posts already in `--dir` in the current output format (`{id}.html` with `--render`, else `{id}.json`) |
-| `--concurrency <N>` | Max concurrent HTTP connections / fan-out width (default 30) |
-| `--pretty` | Pretty-print JSON (default true; pass `--pretty=false` for compact) |
-| `-o <file>` | Output to file (default: stdout) |
-| `--dir <dir>` | Output directory (one `{id}.json` or `{id}.html` per post) |
-| `-v` | Verbose (debug-level) logging to stderr |
-| `--version` | Print version and exit |
+## Choosing posts
 
-Run `ljp -h` for the full list.
+The second argument selects posts; without it, the whole journal is fetched.
 
-With `--images`, the rewritten `<img src>` paths are relative to wherever the
-post files land — the `--dir` directory, or the directory holding the `-o` file
-— so `ljp --render --images ./img --dir ./posts news` produces an archive you
-can browse by opening any `posts/{id}.html` directly, and the whole tree stays
-valid if you move or copy it. Streaming to stdout has no output directory, so
-there the paths stay relative to the working directory instead.
+| Selector | Meaning |
+|----------|---------|
+| *(none)* | every post |
+| `1-10` | ordinal range — `1` is the oldest post |
+| `1,5,100` | ordinal list |
+| `@166511` | one post by its LJ ID (the number in the URL) |
+| `@256,@166511` | list of LJ IDs |
+| `@256-@100000` | every post whose LJ ID falls in the range |
+| `2019/05` | one month |
+| `2019/01-2020/06` | month range, inclusive |
+
+A single post can also be given directly: `news/166511`,
+`https://news.livejournal.com/166511.html`, or
+`https://users.livejournal.com/_user_/12345.html` for underscore usernames.
+
+Mode flags replace the selector:
+
+```bash
+ljp --count news                       # number of posts
+ljp --first news                       # oldest post
+ljp --last news                        # newest post
+ljp --latest 5 --dir ./posts news      # 5 newest posts
+ljp --latest-with-comments 5 --dir ./posts news   # 5 newest posts that have comments
+```
+
+## Flags
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--comments` | off | Include the comment tree |
+| `--format html\|markdown\|text` | `html` | Format of post and comment bodies |
+| `--images <dir>` | — | Download images from posts and comments into `<dir>` and point `<img src>` at the local copies |
+| `--render` | off | Write a styled HTML page instead of JSON (needs `-o` or `--dir` for more than one post) |
+| `--dir <dir>` | — | One file per post: `{id}.json`, or `{id}.html` with `--render` (plus `index.html`) |
+| `-o <file>` | stdout | Output file, for a single post |
+| `--resume` | off | With `--dir`: skip posts already saved there in the current output format |
+| `--pretty` | `true` | Indented JSON; `--pretty=false` for one compact object per line |
+| `--concurrency <N>` | `30` | Maximum parallel HTTP connections |
+| `--count`, `--first`, `--last` | | See [Choosing posts](#choosing-posts) |
+| `--latest <N>`, `--latest-with-comments <N>` | | See [Choosing posts](#choosing-posts) |
+| `-v` | off | Debug logging to stderr |
+| `--version` | | Print version and exit |
 
 ## Output
 
-Single post: pretty JSON to stdout. Multiple posts (without `--dir`): JSONL — pretty-printed by default; pass `--pretty=false` for one compact object per line. With `--dir`, each post becomes `{dir}/{id}.json` (or `{id}.html` with `--render`; a browsable `{dir}/index.html` listing every saved post, newest first, is regenerated after each completed run).
+A single post is written as one JSON object. Several posts without `--dir` go
+to stdout as a stream of JSON objects (JSONL with `--pretty=false`).
 
 ```json
 {
@@ -113,25 +100,75 @@ Single post: pretty JSON to stdout. Multiple posts (without `--dir`): JSONL — 
   "author": "news",
   "body": "<p>Post content...</p>",
   "tags": ["updates"],
+  "reply_count": 2,
   "comments": [
     {
       "id": 10193184,
-      "talk_id": 10193184,
+      "talk_id": 39817,
       "parent_id": 0,
       "level": 1,
       "author": "User Display Name",
       "username": "user_login",
-      "date": "December 17 2024, 17:02",
+      "date": "December 17 2024, 17:02:00 UTC",
       "date_unix": 1734454920,
-      "body": "Comment text..."
+      "body": "Comment text...",
+      "children": [
+        {
+          "id": 10193440,
+          "talk_id": 39818,
+          "parent_id": 10193184,
+          "level": 2,
+          "author": "Another User",
+          "username": "another_user",
+          "date": "December 17 2024, 17:10:00 UTC",
+          "date_unix": 1734455400,
+          "body": "A reply..."
+        }
+      ]
     }
   ]
 }
 ```
 
-`children` appears only on parents whose replies you also fetched; Post-level
-`reply_count` and `og` and Comment fields `subject`, `userpic`, `deleted` are
-omitted when zero/empty.
+- `comments` is the reply tree: top-level comments in posting order, replies
+  nested in `children`, `level` is the depth (1 = top level).
+- A deleted comment that still has replies appears as a placeholder with
+  `"deleted": true` and an empty body, so its replies keep their place.
+  Deleted comments without replies are left out.
+- `date_unix` of a post is approximate: LJ shows post times without a time
+  zone, so they are read as UTC. Comment times are exact.
+- `subject`, `userpic`, `og`, `tags`, and `children` are omitted when empty.
+
+`--format markdown` and `--format text` convert both post and comment bodies;
+line breaks from the original survive in both.
+
+## Be gentle with LiveJournal
+
+LJ blocks addresses that scrape too hard. The symptoms escalate from
+occasional `connection reset by peer`, through timeouts, to every connection
+failing — for about an hour, from every machine behind the same public IP.
+It looks exactly like an LJ outage.
+
+- For a short job the default `--concurrency 30` is fine.
+- For a whole large journal with comments, use `--concurrency 10`.
+- If you are already blocked, stop and wait an hour; retrying only extends it.
+
+ljp keeps the request count low on its own: the post list comes from LJ's
+XML-RPC interface (one request per 50 posts), comment threads are fetched
+by thread rather than 15 comments per page, and posts without comments cost
+no comment request at all.
+
+## Limitations
+
+- Only public posts are visible. Friends-only, private, and logged-in-only
+  (18+) posts are not.
+- Screened comments are not visible.
+- If LJ's XML-RPC interface is unavailable, ljp falls back to scraping
+  journal pages. Then `--count` and ordinal selectors use LJ's own index
+  pages, which drop the oldest posts of large journals (ljp prints a warning),
+  and listing a whole journal takes one request per month since 1999.
+- If the comment-thread endpoint is unavailable, comments are still all
+  fetched, but without nesting (a warning is logged).
 
 ## Library
 
@@ -146,42 +183,47 @@ import (
 )
 
 client := lj.NewClient()
-// Optional: structured progress logging. nil (default) is silent.
+client.SetConcurrency(10)
+// Optional: structured progress logging. nil (the default) is silent.
 client.Logger = slog.New(slog.NewTextHandler(os.Stderr, nil))
-// Options — set BEFORE the first fetch; they're read inside ParsePost.
+// Options — set before the first request.
 client.BodyFormat = lj.FormatMarkdown // FormatHTML (default), FormatMarkdown, FormatText
-client.ImagesDir = "./images"         // download images locally
-// Only if you save the body somewhere other than the working directory: the
+client.ImagesDir = "./images"         // download images here
+// Only if the body is saved somewhere other than the working directory: the
 // prefix written into <img src>, relative to that file. Defaults to ImagesDir.
 client.ImagesRef = "../images"        // e.g. body destined for ./posts/{id}.html
 ctx := context.Background()
 
-// Single post + comments
+// One post and its comment tree
 post, err := lj.ParsePost(ctx, client, "news", 166511)
 if err != nil {
     log.Fatal(err)
 }
-post.Comments, err = lj.ParseComments(ctx, client, "news", 166511)
-if err != nil {
-    log.Fatal(err)
+if !post.NoReplies() { // the post page already says whether there are any
+    post.Comments, err = lj.ParseComments(ctx, client, "news", 166511)
+    if err != nil {
+        log.Fatal(err)
+    }
 }
-_ = post // use post.Title, post.Body, post.Comments, ...
 
-// Journal operations
-_, _ = lj.FindFirstPostID(ctx, client, "news") // oldest post (HEAD-probe + binary search)
-_, _ = lj.FindLastPostID(ctx, client, "news")  // newest post
-_, _ = lj.FetchPostIndex(ctx, client, "news")  // ?skip= pages, fast but caps at LJ's index limit
-_, _ = lj.FetchFullPostIndex(ctx, client, "news") // monthly archives, exhaustive
-_, _ = lj.FetchMonthlyPostIndex(ctx, client, "news", 2019, 5, 2019, 6) // archives for May-June 2019
+// Walk the journal newest → oldest with reply counts (XML-RPC, 50 per request)
+err = lj.WalkPostIndex(ctx, client, "news", func(m lj.PostMeta) bool {
+    log.Println(m.ID, m.Time, m.ReplyCount, m.Subject)
+    return true // false stops the walk
+})
 
-// Stream all posts with a callback (sequential — for parallel use FetchFullPostIndex + ParsePost yourself).
-if err := lj.ParseJournal(ctx, client, "news", true, func(p *lj.Post) error {
-    // process each post
-    return nil
-}); err != nil {
-    log.Fatal(err)
-}
+// Other index helpers, all returning post IDs oldest first
+_, _ = lj.FetchFullPostIndex(ctx, client, "news")                     // every post
+_, _ = lj.FetchMonthlyPostIndex(ctx, client, "news", 2019, 5, 2019, 6) // May–June 2019
+_, _ = lj.FindFirstPostID(ctx, client, "news")                        // oldest post
+_, _ = lj.FindLastPostID(ctx, client, "news")                         // newest post
+
+// Render a post as a standalone HTML page
+_ = lj.RenderPost(os.Stdout, post)
 ```
+
+See the [package documentation](https://pkg.go.dev/github.com/wpt/ljp/pkg/lj)
+for details.
 
 ## Development
 
@@ -192,7 +234,7 @@ go build ./cmd/ljp/
 go test ./...
 ```
 
-Tests use `httptest.Server` and do not hit the network.
+Tests use local `httptest` servers and never touch the network.
 
 ## License
 

@@ -32,7 +32,7 @@ func fatalf(format string, args ...any) {
 
 func main() {
 	comments := flag.Bool("comments", false, "include comments")
-	count := flag.Bool("count", false, "show indexable post count and exit")
+	count := flag.Bool("count", false, "show post count and exit")
 	first := flag.Bool("first", false, "fetch the oldest post")
 	last := flag.Bool("last", false, "fetch the newest post")
 	latest := flag.Int("latest", 0, "fetch the N newest posts")
@@ -63,7 +63,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  ljp --comments news 1-10          (first 10 with comments)\n")
 		fmt.Fprintf(os.Stderr, "  ljp news @166511                   (single post by LJ ID)\n")
 		fmt.Fprintf(os.Stderr, "  ljp news/166511                    (same, old syntax)\n")
-		fmt.Fprintf(os.Stderr, "  ljp --count news                  (indexable post count)\n")
+		fmt.Fprintf(os.Stderr, "  ljp --count news                  (number of posts)\n")
 		fmt.Fprintf(os.Stderr, "  ljp --first news                  (oldest post)\n")
 		fmt.Fprintf(os.Stderr, "  ljp --last news                   (newest post)\n")
 		fmt.Fprintf(os.Stderr, "  ljp --latest 5 --dir ./posts news (5 newest posts)\n")
