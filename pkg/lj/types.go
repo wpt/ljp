@@ -17,10 +17,11 @@ type Post struct {
 	// interpreted as UTC — treat DateUnix as accurate to within the journal's
 	// timezone offset, not to the second. Comment timestamps come from LJ's own
 	// epoch (Comment.DateUnix) and are exact.
-	DateUnix int64    `json:"date_unix,omitzero"`
-	Author   string   `json:"author"`
-	Body     string   `json:"body"`
-	Tags     []string `json:"tags,omitempty"`
+	DateUnix int64 `json:"date_unix,omitzero"`
+	// Author is the poster's login, or the journal name if the byline is absent.
+	Author string   `json:"author"`
+	Body   string   `json:"body"`
+	Tags   []string `json:"tags,omitempty"`
 	// ReplyCount is what LJ's Site.page reports — best-effort, may be zero on
 	// malformed pages.
 	ReplyCount int `json:"reply_count,omitzero"`

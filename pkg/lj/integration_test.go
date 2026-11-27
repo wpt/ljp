@@ -65,6 +65,24 @@ func TestParsePostFull(t *testing.T) {
 	}
 }
 
+func TestParsePostUsesCommunityByline(t *testing.T) {
+	for _, byline := range []string{
+		`<dl class="aentry-head__userpanel"><dd><span class="aentry-head__username"><span class="ljuser i-ljuser-type-C" data-ljuser="group"></span><span class="ljuser" data-ljuser="poster"></span></span></dd></dl>`,
+		`<dl class="b-singlepost-author"><dd><span class="b-singlepost-author-user"><span class="ljuser" lj:user="poster"></span></span></dd></dl>`,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, byline, `<div class="aentry-post__text"><span class="ljuser" data-ljuser="mentioned"></span></div>`)
+		}))
+		post, err := ParsePost(context.Background(), newTestClient(srv.URL+"/%s"), "group", 5)
+		srv.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if post.Author != "poster" || !strings.HasSuffix(post.URL, "/group/5.html") {
+			t.Errorf("post author=%q url=%q", post.Author, post.URL)
+		}
+	}
+}
 func TestParseCommentsFull(t *testing.T) {
 	var mu sync.Mutex
 	var pagesSeen []int

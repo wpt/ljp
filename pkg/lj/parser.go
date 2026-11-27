@@ -28,7 +28,7 @@ var (
 )
 
 // ParsePost fetches one LiveJournal post by (user, id) and returns the parsed
-// [Post]. Populates Title, Date, Body, Tags, ReplyCount, and OG. Comments are
+// [Post]. Populates Title, Author, Date, Body, Tags, ReplyCount, and OG. Comments are
 // NOT populated — call ParseComments separately and stitch the result into
 // post.Comments. Body format follows client.BodyFormat (default HTML); when
 // client.ImagesDir is non-empty, inline <img> URLs are downloaded into that
@@ -58,6 +58,15 @@ func ParsePost(ctx context.Context, client *Client, user string, id int) (*Post,
 		Author: user,
 	}
 
+	// The byline can contain both the poster and the destination community.
+	// Scope the lookup to the entry header so names in the body or replies
+	// cannot override the author.
+	byline := doc.Find(".aentry-head__userpanel .aentry-head__username .ljuser, .b-singlepost-author .b-singlepost-author-user .ljuser").
+		Not(".i-ljuser-type-C").First()
+	if author := strings.TrimSpace(byline.AttrOr("data-ljuser", byline.AttrOr("lj:user", ""))); author != "" {
+		post.Author = author
+	}
+
 	if sp, err := extractSitePage(body); err == nil {
 		post.ReplyCount = sp.ReplyCount
 		post.replyCountKnown = true
@@ -76,7 +85,10 @@ func ParsePost(ctx context.Context, client *Client, user string, id int) (*Post,
 		post.DateUnix = t.Unix()
 	}
 
-	bodyEl := doc.Find("div.aentry-post__text")
+	bodyEl := doc.Find("div.aentry-post__text").First()
+	if bodyEl.Length() == 0 {
+		bodyEl = doc.Find(".b-singlepost-body.entry-content").First()
+	}
 	if bodyEl.Length() > 0 {
 		format := client.effectiveFormat()
 		bodyHTML, _ := bodyEl.Html()
