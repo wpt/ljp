@@ -154,10 +154,8 @@ func TestParseCommentsFull(t *testing.T) {
 	}
 }
 
-// TestParseCommentsStopsOnRepeatedPage covers LJ's "last page returns
-// forever" quirk when replycount can't be reached (screened comments count
-// toward it but are never served): the walk stops at the first page that adds
-// nothing, and the duplicates collapse.
+// TestParseCommentsStopsOnRepeatedPage covers LJ's repeating last page and
+// its replycount occasionally exceeding the number of visible comments.
 func TestParseCommentsStopsOnRepeatedPage(t *testing.T) {
 	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -183,26 +181,44 @@ func TestParseCommentsStopsOnRepeatedPage(t *testing.T) {
 	}
 }
 
-// TestParseCommentsStopsAtReplyCount: once every reply LJ counts is loaded,
-// no further page is requested — a small post costs one request.
-func TestParseCommentsStopsAtReplyCount(t *testing.T) {
-	var requests atomic.Int32
+// An understated replycount and a page with only updated entries or more
+// stubs must not hide subsequent pages. Expanded records can omit their parent.
+func TestParseCommentsContinuesPastReportedCount(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		fmt.Fprint(w, threadJSON(2,
-			`{"article":"a","talkid":1,"dtalkid":10,"loaded":1}`,
-			`{"article":"b","talkid":2,"dtalkid":11,"parent":10,"loaded":1}`))
+		if r.URL.Query().Get("thread") == "12" {
+			fmt.Fprint(w, threadJSON(1, `{"article":"branch","talkid":3,"dtalkid":12,"loaded":1}`))
+			return
+		}
+		switch queryPage(r) {
+		case 1:
+			fmt.Fprint(w, threadJSON(1,
+				`{"article":"root","talkid":1,"dtalkid":10,"loaded":1}`,
+				`{"talkid":2,"dtalkid":11,"parent":10,"loaded":0}`))
+		case 2:
+			fmt.Fprint(w, threadJSON(1,
+				`{"article":"now loaded","talkid":2,"dtalkid":11,"loaded":1}`,
+				`{"type":"more","data":"12","parent":11}`))
+		default:
+			fmt.Fprint(w, threadJSON(1, `{"article":"later root","talkid":4,"dtalkid":13,"loaded":1}`))
+		}
 	}))
 	defer srv.Close()
 
-	client := newTestClient(srv.URL)
-	client.baseURL = srv.URL + "/%s"
-
-	if _, err := ParseComments(context.Background(), client, "testuser", 12345); err != nil {
-		t.Fatalf("ParseComments: %v", err)
+	client := newTestClient(srv.URL + "/%s")
+	tree, err := ParseComments(context.Background(), client, "testuser", 12345)
+	if err != nil || CountComments(tree) != 4 || len(tree) != 2 {
+		t.Fatalf("got %d comments and %d roots, err=%v", CountComments(tree), len(tree), err)
 	}
-	if n := requests.Load(); n != 1 {
-		t.Errorf("requests = %d, want 1", n)
+	if len(tree[0].Children) != 1 || tree[1].ID != 13 {
+		t.Fatalf("unexpected roots: %+v", tree)
+	}
+	child := tree[0].Children[0]
+	if child.ID != 11 || child.ParentID != 10 || len(child.Children) != 1 {
+		t.Fatalf("unexpected child: %+v", child)
+	}
+	branch := child.Children[0]
+	if branch.ID != 12 || branch.ParentID != 11 || branch.Level != 3 {
+		t.Fatalf("unexpected nested reply: %+v", branch)
 	}
 }
 
@@ -210,11 +226,13 @@ func TestParseCommentsStopsAtReplyCount(t *testing.T) {
 // flat view still yields every comment — as roots, since flat pages carry no
 // parent links.
 func TestParseCommentsFallsBackToFlat(t *testing.T) {
+	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/__rpc_get_thread") {
-			http.NotFound(w, r)
+			fmt.Fprint(w, `{"error":"unavailable"}`)
 			return
 		}
+		requests.Add(1)
 		if r.URL.Query().Get("view") != "flat" {
 			t.Errorf("unexpected request %s", r.URL)
 		}
@@ -238,6 +256,27 @@ func TestParseCommentsFallsBackToFlat(t *testing.T) {
 	}
 	if want := []string{"first comment", "reply", "page two comment"}; !reflect.DeepEqual(bodies, want) {
 		t.Errorf("bodies = %q, want %q", bodies, want)
+	}
+	if requests.Load() != 2 {
+		t.Errorf("flat requests = %d, want 2", requests.Load())
+	}
+}
+
+func TestParseCommentsReportsUnresolvedThread(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("thread") != "" {
+			fmt.Fprint(w, threadJSON(2))
+			return
+		}
+		fmt.Fprint(w, threadJSON(2,
+			`{"dtalkid":10,"talkid":1,"loaded":1,"article":"root"}`,
+			`{"dtalkid":11,"talkid":2,"loaded":0,"parent":10}`))
+	}))
+	defer srv.Close()
+
+	tree, err := ParseComments(context.Background(), newTestClient(srv.URL+"/%s"), "testuser", 1)
+	if err == nil || len(tree) != 0 || !strings.Contains(err.Error(), "thread 11") {
+		t.Fatalf("tree = %v, err = %v, want incomplete-thread error", tree, err)
 	}
 }
 

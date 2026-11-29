@@ -1,13 +1,11 @@
 package lj
 
 import (
-	"log/slog"
 	"strings"
 	"testing"
 )
 
 func TestDetectMaxPage(t *testing.T) {
-	log := slog.New(slog.DiscardHandler)
 	tests := []struct {
 		name string
 		html string
@@ -58,7 +56,7 @@ func TestDetectMaxPage(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := detectMaxPage([]byte(tt.html), log)
+			got := detectMaxPage([]byte(tt.html))
 			if got != tt.want {
 				t.Errorf("got %d, want %d", got, tt.want)
 			}
@@ -66,12 +64,11 @@ func TestDetectMaxPage(t *testing.T) {
 	}
 }
 
-func TestDetectMaxPageCap(t *testing.T) {
-	// Anything beyond maxCommentPages must be clamped.
-	log := slog.New(slog.DiscardHandler)
+func TestDetectMaxPageReportsOversizedPagination(t *testing.T) {
+	// The walk rejects an oversized index instead of treating the cap as its last page.
 	html := `<html><body><a href="?page=99999&format=light">x</a></body></html>`
-	if got := detectMaxPage([]byte(html), log); got != maxCommentPages {
-		t.Errorf("got %d, want %d (cap)", got, maxCommentPages)
+	if got := detectMaxPage([]byte(html)); got != 99999 {
+		t.Errorf("got %d, want 99999", got)
 	}
 }
 
@@ -257,8 +254,8 @@ func TestExtractSitePage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if sp.ReplyCount != 2 {
-		t.Errorf("replycount = %d, want 2", sp.ReplyCount)
+	if sp.ReplyCount == nil || *sp.ReplyCount != 2 {
+		t.Errorf("replycount in %+v, want 2", sp)
 	}
 	if len(sp.Comments) != 2 {
 		t.Fatalf("comments count = %d, want 2", len(sp.Comments))

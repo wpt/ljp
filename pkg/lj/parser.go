@@ -67,11 +67,11 @@ func ParsePost(ctx context.Context, client *Client, user string, id int) (*Post,
 		post.Author = author
 	}
 
-	if sp, err := extractSitePage(body); err == nil {
-		post.ReplyCount = sp.ReplyCount
-		post.replyCountKnown = true
-	} else {
+	if sp, err := extractSitePage(body); err != nil {
 		client.log().Warn("extract Site.page failed", "user", user, "id", id, "err", err)
+	} else if sp.ReplyCount != nil && *sp.ReplyCount >= 0 {
+		post.ReplyCount = *sp.ReplyCount
+		post.replyCountKnown = true
 	}
 
 	post.Title = strings.TrimSpace(doc.Find("h1.aentry-post__title").Text())

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"html"
 	"io"
-	"log/slog"
 	"net/url"
 	"regexp"
 	"slices"
@@ -65,7 +64,7 @@ func ParseComments(ctx context.Context, client *Client, user string, id int) ([]
 		return nil, err
 	}
 	tree := pruneDeleted(BuildCommentTree(comments))
-	setLevels(tree, 1)
+	setLevels(tree, 0, 1)
 	return tree, nil
 }
 
@@ -76,98 +75,121 @@ type threadsUnavailableError struct{ err error }
 func (e *threadsUnavailableError) Error() string { return "threaded comments: " + e.err.Error() }
 func (e *threadsUnavailableError) Unwrap() error { return e.err }
 
-// threadPage is the __rpc_get_thread response.
+// threadPage is the __rpc_get_thread response. The count is a hint: LJ can
+// report a different number from the comments it actually makes visible.
 type threadPage struct {
 	ReplyCount int          `json:"replycount"`
 	Comments   []rawComment `json:"comments"`
 }
 
-// fetchThreadedComments collects every comment of a post from __rpc_get_thread:
-// the root-thread pages first, then ?thread= expansions of collapsed subtrees
-// and of any comment that still came back without its body.
 func fetchThreadedComments(ctx context.Context, client *Client, user string, id int) ([]rawComment, error) {
-	byID := make(map[int]int) // dtalkid -> index in all
+	byID := make(map[int]int)
+	stubParents := make(map[int]int)
 	var all []rawComment
-	var expand []int // dtalkids to fetch via ?thread=
+	var pending []int
 	queued := make(map[int]bool)
 
-	enqueue := func(dtalkid int) {
-		if dtalkid > 0 && !queued[dtalkid] {
-			queued[dtalkid] = true
-			expand = append(expand, dtalkid)
-		}
+	resolved := func(id int) bool {
+		i, seen := byID[id]
+		return seen && (all[i].Loaded != 0 || all[i].Deleted != 0)
 	}
-	// merge folds one response into all, preferring loaded copies over
-	// collapsed ones, and queues collapsed subtrees. Returns how many comments
-	// were new.
-	merge := func(cs []rawComment) int {
-		added := 0
-		for _, c := range cs {
+	enqueue := func(id int) bool {
+		if id <= 0 || queued[id] || resolved(id) {
+			return false
+		}
+		queued[id] = true
+		pending = append(pending, id)
+		return true
+	}
+	merge := func(rows []rawComment) bool {
+		progress := false
+		for _, c := range rows {
 			if c.DTalkID == 0 {
-				// "N more comments" stub: data lists the dtalkids of the hidden
-				// subtree roots. (Asking for ?thread=<stub's parent> just returns
-				// the same stub again.)
-				for f := range strings.SplitSeq(c.Data, ":") {
-					if n, err := strconv.Atoi(f); err == nil {
-						enqueue(n)
+				// LJ lists hidden subtree root IDs in a stub's data field.
+				for field := range strings.SplitSeq(c.Data, ":") {
+					target, err := strconv.Atoi(field)
+					if err != nil || target <= 0 {
+						continue
+					}
+					if c.Parent != 0 && stubParents[target] == 0 {
+						stubParents[target] = c.Parent
+						if i, seen := byID[target]; seen && all[i].Parent == 0 {
+							all[i].Parent = c.Parent
+							progress = true
+						}
+					}
+					if enqueue(target) {
+						progress = true
 					}
 				}
 				continue
 			}
+
 			i, seen := byID[c.DTalkID]
 			if !seen {
+				if c.Parent == 0 {
+					c.Parent = stubParents[c.DTalkID]
+				}
 				byID[c.DTalkID] = len(all)
 				all = append(all, c)
-				added++
-				continue
+				progress = true
+			} else {
+				previous := &all[i]
+				if previous.Parent == 0 && c.Parent != 0 {
+					previous.Parent = c.Parent
+					progress = true
+				}
+				if previous.Deleted == 0 && (c.Deleted != 0 || previous.Loaded == 0 && c.Loaded != 0) {
+					if c.Parent == 0 {
+						c.Parent = previous.Parent
+					}
+					*previous = c
+					progress = true
+				}
 			}
-			if c.Loaded != 0 && all[i].Loaded == 0 {
-				// Keep the parent we already have: a ?thread= response reports
-				// levels relative to the expanded subtree, but parents are absolute.
-				all[i] = c
-			}
-		}
-		return added
-	}
-
-	first, err := fetchThreadPage(ctx, client, client.threadPageURL(user, id, 1))
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, err
-		}
-		return nil, &threadsUnavailableError{err: err}
-	}
-	merge(first.Comments)
-	// Pages repeat the last one forever past the end, so stop at the first page
-	// that adds nothing — or as soon as every reply LJ counts is in hand.
-	for page := 2; page <= maxCommentPages && liveCount(all) < first.ReplyCount; page++ {
-		tp, err := fetchThreadPage(ctx, client, client.threadPageURL(user, id, page))
-		if err != nil {
-			return nil, fmt.Errorf("comments page %d: %w", page, err)
-		}
-		if merge(tp.Comments) == 0 {
-			break
-		}
-	}
-
-	for expansions := 0; ; {
-		// Comments listed without a body (collapsed in place) are unfolded the
-		// same way as stubbed subtrees.
-		for _, c := range all {
 			if c.Loaded == 0 && c.Deleted == 0 {
 				enqueue(c.DTalkID)
 			}
 		}
-		if len(expand) == 0 {
+		return progress
+	}
+
+	first, err := fetchThreadPage(ctx, client, client.threadPageURL(user, id, 1))
+	if err == nil && !merge(first.Comments) {
+		if len(first.Comments) == 0 && first.ReplyCount == 0 {
+			return nil, nil
+		}
+		err = errors.New("first thread page contains no usable comments")
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, &threadsUnavailableError{err: err}
+	}
+
+	// LJ repeats the last page. New stub targets and newly loaded copies count
+	// as progress too. The advertised count can be low or include hidden rows.
+	for page := 2; ; page++ {
+		if page > maxCommentPages {
+			return nil, fmt.Errorf("comment pagination exceeded %d pages", maxCommentPages)
+		}
+		tp, err := fetchThreadPage(ctx, client, client.threadPageURL(user, id, page))
+		if err != nil {
+			return nil, fmt.Errorf("comments page %d: %w", page, err)
+		}
+		if !merge(tp.Comments) {
 			break
 		}
-		if expansions+len(expand) > maxThreadExpansions {
-			client.log().Warn("comment thread expansion cap reached, some replies may be missing",
-				"user", user, "id", id, "cap", maxThreadExpansions)
-			break
+	}
+
+	expansions := 0
+	for len(pending) > 0 {
+		batch := slices.DeleteFunc(pending, resolved)
+		pending = nil
+		if expansions+len(batch) > maxThreadExpansions {
+			return nil, fmt.Errorf("comment thread expansion exceeded %d requests", maxThreadExpansions)
 		}
-		batch := expand
-		expand = nil
 		expansions += len(batch)
 
 		results := make([][]rawComment, len(batch))
@@ -186,25 +208,18 @@ func fetchThreadedComments(ctx context.Context, client *Client, user string, id 
 		if err := eg.Wait(); err != nil {
 			return nil, err
 		}
-		for _, cs := range results { // merge in batch order: deterministic
-			merge(cs)
+		for _, rows := range results {
+			merge(rows)
+		}
+	}
+	for target := range queued {
+		if !resolved(target) {
+			return nil, fmt.Errorf("comment thread %d: reply remained unavailable after expansion", target)
 		}
 	}
 
-	client.log().Debug("comments fetched", "user", user, "id", id, "count", len(all), "expanded", len(queued))
+	client.log().Debug("comments fetched", "user", user, "id", id, "count", len(all), "expanded", expansions)
 	return all, nil
-}
-
-// liveCount counts loaded, non-deleted comments — the ones LJ's replycount
-// covers.
-func liveCount(cs []rawComment) int {
-	n := 0
-	for _, c := range cs {
-		if c.Loaded != 0 && c.Deleted == 0 {
-			n++
-		}
-	}
-	return n
 }
 
 func fetchThreadPage(ctx context.Context, client *Client, u string) (*threadPage, error) {
@@ -221,66 +236,77 @@ func fetchThreadPage(ctx context.Context, client *Client, u string) (*threadPage
 	if err := json.Unmarshal(body, &tp); err != nil {
 		return nil, fmt.Errorf("decode %s: %w", u, err)
 	}
+	if tp.Comments == nil {
+		return nil, fmt.Errorf("decode %s: missing comments array", u)
+	}
+	for _, row := range tp.Comments {
+		if row.DTalkID <= 0 && row.Data == "" {
+			return nil, fmt.Errorf("decode %s: invalid comment entry", u)
+		}
+	}
 	return &tp, nil
 }
 
-// fetchFlatComments is the fallback: every ?view=flat page (page 1 to learn
-// the page count, the rest in parallel). Flat entries carry no parent links.
+// Flat pages expose navigation links, which can move as the current page
+// changes. Follow newly discovered ranges until no more links appear.
 func fetchFlatComments(ctx context.Context, client *Client, user string, id int) ([]rawComment, error) {
-	first, maxPage, err := fetchFlatPage(ctx, client, user, id, 1, true)
+	first, err := fetchFlatPage(ctx, client, user, id, 1)
 	if err != nil {
 		return nil, err
 	}
-	all := first
-	if maxPage > 1 {
+	all, last := first.comments, first.last
+	for start := 2; start <= last; {
+		if last > maxCommentPages {
+			return nil, fmt.Errorf("flat comment pagination exceeded %d pages", maxCommentPages)
+		}
+		results := make([]flatPage, last-start+1)
 		eg, ectx := errgroup.WithContext(ctx)
 		eg.SetLimit(client.concurrency())
-		results := make([][]rawComment, maxPage-1)
-		for page := 2; page <= maxPage; page++ {
+		for page := start; page <= last; page++ {
 			eg.Go(func() error {
-				cs, _, err := fetchFlatPage(ectx, client, user, id, page, false)
-				if err != nil {
-					return fmt.Errorf("flat page %d: %w", page, err)
-				}
-				results[page-2] = cs
-				return nil
+				result, err := fetchFlatPage(ectx, client, user, id, page)
+				results[page-start] = result
+				return err
 			})
 		}
 		if err := eg.Wait(); err != nil {
 			return nil, err
 		}
-		for _, cs := range results {
-			all = append(all, cs...)
+		start = last + 1
+		for _, result := range results {
+			all = append(all, result.comments...)
+			last = max(last, result.last)
 		}
-	}
-	for i := range all {
-		all[i].Loaded = 1 // the flat view always carries full bodies
 	}
 	return all, nil
 }
 
-// fetchFlatPage fetches one flat-view comment page. detectPages controls
-// whether the page is parsed for the pagination max — only needed for page 1,
-// so callers fetching pages 2..N pass false to skip a full DOM parse.
-func fetchFlatPage(ctx context.Context, client *Client, user string, id, page int, detectPages bool) ([]rawComment, int, error) {
+type flatPage struct {
+	comments []rawComment
+	last     int
+}
+
+func fetchFlatPage(ctx context.Context, client *Client, user string, id, page int) (flatPage, error) {
 	resp, err := client.Get(ctx, client.commentsURL(user, id, page))
 	if err != nil {
-		return nil, 0, fmt.Errorf("fetch comments page %d: %w", page, err)
+		return flatPage{}, fmt.Errorf("fetch comments page %d: %w", page, err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, 0, fmt.Errorf("read comments page %d: %w", page, err)
-	}
-	maxPage := 1
-	if detectPages {
-		maxPage = detectMaxPage(body, client.log())
+		return flatPage{}, fmt.Errorf("read comments page %d: %w", page, err)
 	}
 	sp, err := extractSitePage(body)
 	if err != nil {
-		return nil, 0, fmt.Errorf("extract Site.page page=%d: %w", page, err)
+		return flatPage{}, fmt.Errorf("extract Site.page page=%d: %w", page, err)
 	}
-	return sp.Comments, maxPage, nil
+	if len(sp.Comments) == 0 && (sp.ReplyCount == nil || *sp.ReplyCount != 0) {
+		return flatPage{}, fmt.Errorf("flat comments page %d contains no comments", page)
+	}
+	for i := range sp.Comments {
+		sp.Comments[i].Parent = 0
+	}
+	return flatPage{comments: sp.Comments, last: detectMaxPage(body)}, nil
 }
 
 // convertComments maps raw entries to Comments: body format, unwrapped
@@ -369,17 +395,18 @@ func pruneDeleted(cs []*Comment) []*Comment {
 // setLevels sets Level to the 1-based tree depth. ?thread= expansions report
 // levels relative to the expanded subtree, so the tree itself is the source
 // of truth.
-func setLevels(cs []*Comment, level int) {
+func setLevels(cs []*Comment, parent, level int) {
 	for _, c := range cs {
+		c.ParentID = parent
 		c.Level = level
-		setLevels(c.Children, level+1)
+		setLevels(c.Children, c.ID, level+1)
 	}
 }
 
 // detectMaxPage finds the highest pagination page number by scanning <a> hrefs
 // that look like pagination links (have BOTH page=N and format=light query params).
-// Returns 1 if no pagination links are found. Caps at maxCommentPages.
-func detectMaxPage(body []byte, log *slog.Logger) int {
+// Returns 1 if no pagination links are found.
+func detectMaxPage(body []byte) int {
 	doc, err := goquery.NewDocumentFromReader(bytes.NewReader(body))
 	if err != nil {
 		return 1
@@ -399,9 +426,5 @@ func detectMaxPage(body []byte, log *slog.Logger) int {
 			maxN = n
 		}
 	})
-	if maxN > maxCommentPages {
-		log.Warn("comment pagination exceeds cap, truncating", "detected", maxN, "cap", maxCommentPages)
-		maxN = maxCommentPages
-	}
 	return maxN
 }

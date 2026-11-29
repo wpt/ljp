@@ -31,8 +31,7 @@ type Post struct {
 	// built tree — do not run BuildCommentTree on it again.
 	Comments []*Comment `json:"comments,omitempty"`
 
-	// replyCountKnown is set by ParsePost when the page's Site.page parsed, so
-	// ReplyCount == 0 genuinely means "no replies" rather than "unknown".
+	// replyCountKnown records an explicit, valid replycount from Site.page.
 	replyCountKnown bool
 }
 
@@ -99,7 +98,7 @@ type rawComment struct {
 }
 
 type sitePage struct {
-	ReplyCount int          `json:"replycount"`
+	ReplyCount *int         `json:"replycount"`
 	Comments   []rawComment `json:"comments"`
 }
 
