@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -238,11 +239,20 @@ func (c *Client) SetConcurrency(n int) {
 // be resolved. ParseJournalIndex uses it to accept this journal's absolute post
 // links — the form real LiveJournal emits — while rejecting cross-journal ones.
 func (c *Client) journalHost(user string) string {
-	u, err := url.Parse(fmt.Sprintf(c.baseURL, user))
+	u, err := url.Parse(c.journalBase(user))
 	if err != nil {
 		return ""
 	}
 	return u.Host
+}
+
+func (c *Client) journalBase(user string) string {
+	if c.baseURL == defaultBaseURL && !strings.HasPrefix(user, "_") && !strings.HasSuffix(user, "_") {
+		// LiveJournal's canonical DNS labels replace internal underscores
+		// with hyphens. Match those labels when parsing archive links.
+		user = strings.ReplaceAll(user, "_", "-")
+	}
+	return fmt.Sprintf(c.baseURL, user)
 }
 
 // do runs one HTTP request through the retry loop. Used by both Get and Exists
@@ -526,27 +536,27 @@ func (c *Client) downloadIntoAs(ctx context.Context, root *os.Root, url string, 
 }
 
 func (c *Client) postURL(user string, id int) string {
-	return fmt.Sprintf(c.baseURL+"/%d.html", user, id)
+	return fmt.Sprintf("%s/%d.html", c.journalBase(user), id)
 }
 
 func (c *Client) commentsURL(user string, id, page int) string {
-	return fmt.Sprintf(c.baseURL+"/%d.html?view=flat&page=%d&format=light", user, id, page)
+	return fmt.Sprintf("%s/%d.html?view=flat&page=%d&format=light", c.journalBase(user), id, page)
 }
 
 // threadPageURL is page N of a post's root threads, every subtree expanded.
 func (c *Client) threadPageURL(user string, id, page int) string {
-	return fmt.Sprintf(c.baseURL+"/__rpc_get_thread?journal=%s&itemid=%d&expand_all=1&page=%d", user, user, id, page)
+	return fmt.Sprintf("%s/__rpc_get_thread?journal=%s&itemid=%d&expand_all=1&page=%d", c.journalBase(user), user, id, page)
 }
 
 // threadURL is the expanded subtree rooted at comment dtalkid.
 func (c *Client) threadURL(user string, id, dtalkid int) string {
-	return fmt.Sprintf(c.baseURL+"/__rpc_get_thread?journal=%s&itemid=%d&expand_all=1&thread=%d", user, user, id, dtalkid)
+	return fmt.Sprintf("%s/__rpc_get_thread?journal=%s&itemid=%d&expand_all=1&thread=%d", c.journalBase(user), user, id, dtalkid)
 }
 
 func (c *Client) journalURL(user string, skip int) string {
-	return fmt.Sprintf(c.baseURL+"/?skip=%d", user, skip)
+	return fmt.Sprintf("%s/?skip=%d", c.journalBase(user), skip)
 }
 
 func (c *Client) monthURL(user string, year, month int) string {
-	return fmt.Sprintf(c.baseURL+"/%d/%02d/", user, year, month)
+	return fmt.Sprintf("%s/%d/%02d/", c.journalBase(user), year, month)
 }

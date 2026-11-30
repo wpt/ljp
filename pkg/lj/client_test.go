@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -330,5 +331,19 @@ func TestDownloadFileRetriesZeroByteLeftover(t *testing.T) {
 	}
 	if requestCount != 1 {
 		t.Errorf("made %d requests, expected 1", requestCount)
+	}
+}
+
+func TestUnderscoreUsernameUsesCanonicalArchiveHost(t *testing.T) {
+	client := NewClient()
+	const user = "example_community"
+	if got := client.postURL(user, 12); got != "https://example-community.livejournal.com/12.html" {
+		t.Errorf("post URL = %q", got)
+	}
+	archive := `<a href="https://example-community.livejournal.com/12.html">post</a>
+		<a href="https://another-community.livejournal.com/14.html">sidebar</a>`
+	ids, err := ParseJournalIndex(strings.NewReader(archive), client.journalHost(user))
+	if err != nil || len(ids) != 1 || ids[0] != 12 {
+		t.Errorf("archive IDs = %v, err = %v, want [12]", ids, err)
 	}
 }
