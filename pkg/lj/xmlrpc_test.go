@@ -20,9 +20,10 @@ import (
 // does: newest first, at most 50 per call, beforedate exclusive, non-ASCII
 // strings base64-encoded, and a fault for an unknown journal.
 type fakeXMLRPC struct {
-	journal string
-	posts   []PostMeta
-	calls   atomic.Int32
+	journal       string
+	posts         []PostMeta
+	ascendingTies bool
+	calls         atomic.Int32
 }
 
 var beforeRe = regexp.MustCompile(`<name>beforedate</name><value><string>([^<]*)</string>`)
@@ -50,6 +51,9 @@ func (f *fakeXMLRPC) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	slices.SortFunc(sorted, func(a, b PostMeta) int {
 		if c := strings.Compare(b.Time, a.Time); c != 0 {
 			return c
+		}
+		if f.ascendingTies {
+			return a.ID - b.ID
 		}
 		return b.ID - a.ID
 	})
@@ -116,7 +120,7 @@ func TestWalkPostIndexPagesWholeJournal(t *testing.T) {
 		posts[i].Time = posts[70].Time
 	}
 	posts[119].Subject = "Последний пост"
-	f := &fakeXMLRPC{journal: "testuser", posts: posts}
+	f := &fakeXMLRPC{journal: "testuser", posts: posts, ascendingTies: true}
 	client := newXMLRPCClient(t, f)
 
 	var got []PostMeta
@@ -135,8 +139,8 @@ func TestWalkPostIndexPagesWholeJournal(t *testing.T) {
 			t.Fatalf("post %d delivered twice", m.ID)
 		}
 		seen[m.ID] = true
-		if i > 0 && m.Time > got[i-1].Time {
-			t.Fatalf("not newest-first at %d: %s after %s", i, m.Time, got[i-1].Time)
+		if i > 0 && comparePostDates(got[i-1], m) > 0 {
+			t.Fatalf("not newest-first at %d: %+v after %+v", i, m, got[i-1])
 		}
 	}
 	newest := got[0]
@@ -165,14 +169,31 @@ func TestWalkPostIndexStopsEarly(t *testing.T) {
 	}
 }
 
-func TestWalkPostIndexEmptyJournal(t *testing.T) {
+func TestWalkPostIndexEmptyFirstPageNeedsFallback(t *testing.T) {
 	f := &fakeXMLRPC{journal: "testuser"}
 	client := newXMLRPCClient(t, f)
-	if err := WalkPostIndex(context.Background(), client, "testuser", func(PostMeta) bool {
+	err := WalkPostIndex(context.Background(), client, "testuser", func(PostMeta) bool {
 		t.Error("fn called for an empty journal")
 		return true
-	}); err != nil {
-		t.Fatalf("WalkPostIndex: %v", err)
+	})
+	if !errors.Is(err, ErrIncompletePostIndex) {
+		t.Fatalf("err = %v, want incomplete index error", err)
+	}
+}
+
+func TestWalkPostIndexReportsSaturatedTimestamp(t *testing.T) {
+	posts := fakePosts(52)
+	for i := range posts[:51] {
+		posts[i].Time = posts[50].Time
+	}
+	client := newXMLRPCClient(t, &fakeXMLRPC{journal: "testuser", posts: posts})
+	var seen []int
+	err := WalkPostIndex(context.Background(), client, "testuser", func(m PostMeta) bool {
+		seen = append(seen, m.ID)
+		return true
+	})
+	if !errors.Is(err, ErrIncompletePostIndex) || !slices.Equal(seen, []int{posts[51].ID}) {
+		t.Fatalf("seen %v, err = %v; want only the newer post and an incomplete index error", seen, err)
 	}
 }
 

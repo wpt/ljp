@@ -29,6 +29,10 @@ const (
 // is disabled (see Client.SetXMLRPCURL).
 var ErrNoXMLRPC = errors.New("lj: XML-RPC index disabled")
 
+// ErrIncompletePostIndex means the XML-RPC response cannot establish a
+// complete index. Callers can use the monthly archives in this case.
+var ErrIncompletePostIndex = errors.New("lj: incomplete XML-RPC index")
+
 // PostMeta is one post as listed by LiveJournal's XML-RPC getevents.
 type PostMeta struct {
 	ID int // the number in the post URL (ditemid)
@@ -36,74 +40,88 @@ type PostMeta struct {
 	// "2006-01-02 15:04:05". It orders the index; it is not necessarily
 	// creation order (posts can be backdated).
 	Time       string
-	ReplyCount int // exact count of visible comments
+	ReplyCount int // count reported by LiveJournal, zero if unknown
 	Subject    string
+
+	replyCountKnown bool
 }
 
-// WalkPostIndex lists a journal's public posts newest → oldest by post date,
-// calling fn once per post; fn returns false to stop early. It uses
-// LiveJournal's XML-RPC getevents, which needs no login for public entries and
-// returns 50 posts per call with exact reply counts — a whole journal costs
-// ceil(posts/50) small requests instead of hundreds of archive pages. Event
-// bodies are requested truncated; fetch posts with ParsePost.
-//
-// Returns ErrNoXMLRPC when the client has no XML-RPC endpoint, and an error
-// for an XML-RPC fault (e.g. unknown journal).
+// NoReplies reports whether the index explicitly reported zero replies.
+func (p PostMeta) NoReplies() bool { return p.replyCountKnown && p.ReplyCount == 0 }
+
+// WalkPostIndex lists a journal's public posts newest first by post date.
+// The callback can return false to stop before the rest of the index is read.
+// An empty first page or an unresolvable timestamp boundary returns
+// ErrIncompletePostIndex, so a caller can check the monthly archives.
 func WalkPostIndex(ctx context.Context, client *Client, user string, fn func(PostMeta) bool) error {
 	if client.xmlrpcURL == "" {
 		return ErrNoXMLRPC
 	}
-	log := client.log()
 	seen := make(map[int]bool)
-	// Pages are cut with beforedate = oldest date seen + 1s, so posts sharing
-	// that second are asked for again (dedup'd via seen) instead of being
-	// skipped by an exclusive bound. Only when a page brings nothing new is the
-	// bound tightened to the exact oldest date, and a second empty page ends
-	// the walk. A short page is not trusted as the end: LJ may drop entries it
-	// won't show anonymously after applying the page size.
-	var oldest time.Time
-	exclusive := false
+	before := ""
+	var tail []PostMeta
 	for call := 0; call < maxXMLRPCCalls; call++ {
-		before := ""
-		switch {
-		case oldest.IsZero():
-		case exclusive:
-			before = oldest.Format(eventTimeLayout)
-		default:
-			before = oldest.Add(time.Second).Format(eventTimeLayout)
-		}
 		events, err := getEvents(ctx, client, user, before)
 		if err != nil {
 			return err
 		}
-		log.Debug("xmlrpc index page", "before", before, "events", len(events))
-		slices.SortFunc(events, func(a, b PostMeta) int {
-			return cmp.Or(strings.Compare(b.Time, a.Time), b.ID-a.ID)
-		})
-		added := 0
+		client.log().Debug("xmlrpc index page", "before", before, "events", len(events))
+		if len(events) == 0 && len(tail) == 0 {
+			if call == 0 {
+				return fmt.Errorf("%w: empty first page", ErrIncompletePostIndex)
+			}
+			return nil
+		}
+
+		previous := ""
+		if len(tail) > 0 {
+			previous = tail[0].Time
+		}
+		oldest := previous
+		if len(events) > 0 {
+			slices.SortFunc(events, comparePostDates)
+			oldest = events[len(events)-1].Time
+			if before != "" && events[0].Time >= before {
+				return fmt.Errorf("%w: entries did not respect beforedate %s", ErrIncompletePostIndex, before)
+			}
+			if len(events) >= xmlrpcPageSize && events[0].Time == oldest {
+				return fmt.Errorf("%w: a full page shares timestamp %s", ErrIncompletePostIndex, oldest)
+			}
+		}
+
+		page := tail
 		for _, e := range events {
-			if t, err := time.Parse(eventTimeLayout, e.Time); err == nil && (oldest.IsZero() || t.Before(oldest)) {
-				oldest = t
+			if !seen[e.ID] {
+				page = append(page, e)
+				seen[e.ID] = true
 			}
-			if seen[e.ID] {
-				continue
+		}
+		slices.SortFunc(page, comparePostDates)
+
+		// Hold the oldest second until the next page can pick up entries
+		// that did not fit. This also makes early stops respect ID tie order.
+		tail = nil
+		before = oldest
+		if oldest != previous {
+			cut := len(page)
+			for cut > 0 && page[cut-1].Time == oldest {
+				cut--
 			}
-			seen[e.ID] = true
-			added++
+			tail, page = page[cut:], page[:cut]
+			t, _ := time.Parse(eventTimeLayout, oldest) // checked by getEvents
+			before = t.Add(time.Second).Format(eventTimeLayout)
+		}
+		for _, e := range page {
 			if !fn(e) {
 				return nil
 			}
 		}
-		if added == 0 {
-			if exclusive || oldest.IsZero() {
-				return nil
-			}
-			exclusive = true
-			continue
-		}
-		exclusive = false
 	}
-	return fmt.Errorf("xmlrpc index for %s: more than %d pages", user, maxXMLRPCCalls)
+	return fmt.Errorf("%w: index for %s exceeded %d pages", ErrIncompletePostIndex, user, maxXMLRPCCalls)
+}
+
+func comparePostDates(a, b PostMeta) int {
+	return cmp.Or(strings.Compare(b.Time, a.Time), cmp.Compare(b.ID, a.ID))
 }
 
 // fetchXMLRPCIndex returns every post ID via WalkPostIndex, ascending.
@@ -153,14 +171,19 @@ func getEvents(ctx context.Context, client *Client, user, before string) ([]Post
 			id = ev.member("itemid").int()*256 + ev.member("anum").int()
 		}
 		if id <= 0 {
-			continue
+			return nil, fmt.Errorf("%w: event without a post ID", ErrIncompletePostIndex)
 		}
-		out = append(out, PostMeta{
-			ID:         id,
-			Time:       ev.member("eventtime").str(),
-			ReplyCount: ev.member("reply_count").int(),
-			Subject:    ev.member("subject").str(),
-		})
+		meta := PostMeta{ID: id, Time: ev.member("eventtime").str(), Subject: ev.member("subject").str()}
+		when, err := time.Parse(eventTimeLayout, meta.Time)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid event date for post %d", ErrIncompletePostIndex, id)
+		}
+		meta.Time = when.Format(eventTimeLayout)
+		if count, err := strconv.Atoi(strings.TrimSpace(ev.member("reply_count").str())); err == nil && count >= 0 {
+			meta.ReplyCount = count
+			meta.replyCountKnown = true
+		}
+		out = append(out, meta)
 	}
 	return out, nil
 }

@@ -144,12 +144,9 @@ func FetchPostIndex(ctx context.Context, client *Client, user string) ([]int, er
 
 // FetchFullPostIndex returns every public post ID of the journal, ascending.
 // Unlike FetchPostIndex it is exhaustive: it lists the journal via the XML-RPC
-// index (WalkPostIndex — ceil(posts/50) requests), and if that is disabled or
-// fails it walks the /YYYY/MM/ archive pages from 1999 instead (one request
-// per month, 300+ in all). In the archive walk the current year is covered in
-// full so future-dated pinned posts are caught, and a failed month is a logged
-// warning rather than an error — losing one month of 300+ to a transient
-// failure shouldn't abort a whole-journal walk (contrast FetchMonthlyPostIndex).
+// index and falls back to the /YYYY/MM/ archive pages from 1999 through the
+// end of the current year. A failed month is a warning when XML-RPC is
+// unavailable, and an error if XML-RPC returned ErrIncompletePostIndex.
 func FetchFullPostIndex(ctx context.Context, client *Client, user string) ([]int, error) {
 	if client.xmlrpcURL != "" {
 		ids, err := fetchXMLRPCIndex(ctx, client, user)
@@ -161,8 +158,17 @@ func FetchFullPostIndex(ctx context.Context, client *Client, user string) ([]int
 			return nil, ctx.Err()
 		}
 		client.log().Warn("xmlrpc index failed, walking monthly archives instead", "user", user, "err", err)
+		if errors.Is(err, ErrIncompletePostIndex) {
+			return FetchArchivedPostIndex(ctx, client, user)
+		}
 	}
 	return fetchMonthlyIndex(ctx, client, user, 1999, 1, time.Now().Year(), 12, false)
+}
+
+// FetchArchivedPostIndex returns the IDs in the monthly archives from 1999
+// through the end of the current year. A failed month returns an error.
+func FetchArchivedPostIndex(ctx context.Context, client *Client, user string) ([]int, error) {
+	return FetchMonthlyPostIndex(ctx, client, user, 1999, 1, time.Now().Year(), 12)
 }
 
 // FetchMonthlyPostIndex returns the post IDs found on the /YYYY/MM/ monthly
@@ -249,9 +255,10 @@ func fetchMonthlyIndex(ctx context.Context, client *Client, user string, fromYea
 				// simply contributes no posts. Anything else (5xx/429 after
 				// retries, transport errors) is a real failure.
 				var se *StatusError
-				if !(errors.As(err, &se) && se.Code == http.StatusNotFound) {
-					recordFailure(m.year, m.month, err)
+				if errors.As(err, &se) && se.Code == http.StatusNotFound {
+					return nil
 				}
+				recordFailure(m.year, m.month, err)
 				log.Warn("month fetch failed", "year", m.year, "month", m.month, "err", err)
 				return nil
 			}

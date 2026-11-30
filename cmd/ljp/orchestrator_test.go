@@ -29,8 +29,9 @@ type fakeLJServer struct {
 	commentsByID map[int]int // id -> number of comments to synthesize
 	httpServer   *httptest.Server
 
-	mu       sync.Mutex
-	requests []string // "METHOD path?query" of every request, for assertions
+	mu        sync.Mutex
+	requests  []string // "METHOD path?query" of every request, for assertions
+	eventDate func(int) string
 }
 
 // requested reports whether any request matched pred.
@@ -56,6 +57,7 @@ func (f *fakeLJServer) handle(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	f.mu.Lock()
 	f.requests = append(f.requests, r.Method+" "+r.URL.RequestURI())
+	eventDate := f.eventDate
 	f.mu.Unlock()
 
 	// XML-RPC getevents lastn: newest first, one hour apart, exact reply_count,
@@ -71,6 +73,12 @@ func (f *fakeLJServer) handle(w http.ResponseWriter, r *http.Request) {
 		for i := len(f.postIDs) - 1; i >= 0 && n < 50; i-- {
 			id := f.postIDs[i]
 			ts := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(id) * time.Hour).Format("2006-01-02 15:04:05")
+			if eventDate != nil {
+				ts = eventDate(id)
+				if ts == "" {
+					continue
+				}
+			}
 			if before != "" && ts >= before {
 				continue
 			}
@@ -785,6 +793,69 @@ func TestPostIndexXMLRPC(t *testing.T) {
 	}
 }
 
+func TestPostIndexUsesArchiveForEmptyXMLRPC(t *testing.T) {
+	srv := newFakeLJServer([]int{10, 20, 30}, nil)
+	defer srv.Close()
+	srv.mu.Lock()
+	srv.eventDate = func(int) string { return "" }
+	srv.mu.Unlock()
+
+	ids, complete, err := postIndex(context.Background(), newXMLRPCOrchestratorClient(srv), "testuser")
+	if err != nil || !complete || !slices.Equal(ids, []int{10, 20, 30}) {
+		t.Fatalf("ids=%v complete=%t err=%v, want full monthly index", ids, complete, err)
+	}
+}
+
+func TestNewestModesUseEventDateForBackdatedPosts(t *testing.T) {
+	srv := newFakeLJServer([]int{20, 10}, nil)
+	defer srv.Close()
+	srv.mu.Lock()
+	srv.eventDate = func(id int) string {
+		if id == 20 {
+			return "2020-01-01 00:00:00"
+		}
+		return "2020-01-02 00:00:00"
+	}
+	srv.mu.Unlock()
+
+	// --last takes its ID from the same lookup used by --latest.
+	client := newXMLRPCOrchestratorClient(srv)
+	dir := t.TempDir()
+	ids, err := latestPostIDs(context.Background(), client, "testuser", 1)
+	if err != nil || !slices.Equal(ids, []int{10}) {
+		t.Fatalf("latest IDs = %v, err = %v, want [10]", ids, err)
+	}
+	runLatest(context.Background(), client, "testuser", 1, false, dir, false, false)
+	if got := jsonIDs(t, dir); len(got) != 1 || !got[10] {
+		t.Fatalf("posts on disk = %v, want 10", got)
+	}
+}
+
+func TestLatestWithCommentsRecoversSaturatedTimestamp(t *testing.T) {
+	ids := make([]int, 52)
+	for i := range ids {
+		ids[i] = i + 1
+	}
+	// The lowest ID sharing the timestamp is outside the XML-RPC page.
+	srv := newFakeLJServer(ids, map[int]int{1: 1, 52: 1})
+	defer srv.Close()
+	srv.mu.Lock()
+	srv.eventDate = func(id int) string {
+		if id == 52 {
+			return "2020-01-02 00:00:00"
+		}
+		return "2020-01-01 00:00:00"
+	}
+	srv.mu.Unlock()
+	client := newXMLRPCOrchestratorClient(srv)
+	client.SetConcurrency(1)
+	dir := t.TempDir()
+	runLatestWithComments(context.Background(), client, "testuser", 2, dir, false, false)
+	if got := jsonIDs(t, dir); len(got) != 2 || !got[1] || !got[52] {
+		t.Fatalf("posts on disk = %v, want 1 and 52", got)
+	}
+}
+
 // TestFetchAndWriteSkipsCommentsForNoReplies: a post page reporting zero
 // replies costs no comment request.
 func TestFetchAndWriteSkipsCommentsForNoReplies(t *testing.T) {
@@ -829,5 +900,25 @@ func TestResolveOrdinalsUseXMLRPC(t *testing.T) {
 	}
 	if srv.requested(isIndexPage) {
 		t.Errorf("index pages walked despite XML-RPC: %v", srv.requests)
+	}
+}
+
+func TestRunLatestWithCommentsResumeKeepsNewest(t *testing.T) {
+	for _, xmlrpc := range []bool{false, true} {
+		t.Run(fmt.Sprintf("xmlrpc=%t", xmlrpc), func(t *testing.T) {
+			srv := newFakeLJServer([]int{1, 2, 3}, map[int]int{1: 1, 2: 1, 3: 1})
+			defer srv.Close()
+			client := newOrchestratorClient(srv)
+			if xmlrpc {
+				client = newXMLRPCOrchestratorClient(srv)
+			}
+			client.SetConcurrency(3)
+			client.SkipIDs = map[int]bool{2: true}
+			dir := t.TempDir()
+			runLatestWithComments(context.Background(), client, "testuser", 1, dir, false, false)
+			if got := jsonIDs(t, dir); len(got) != 1 || !got[3] {
+				t.Fatalf("saved %v, want post 3", got)
+			}
+		})
 	}
 }
