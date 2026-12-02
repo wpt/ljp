@@ -271,11 +271,8 @@ func main() {
 // Both paths go through filepath.Abs before filepath.Rel, which refuses a mixed
 // absolute/relative pair. Either mix is reachable: --images /srv/img --dir
 // ./posts and --images ./img --dir /srv/posts. Rel'ing them is not cosmetic —
-// keeping ImagesDir verbatim would emit a cwd-relative src into a file that
-// isn't in the cwd (the exact bug ImagesRef exists to fix), and on Windows an
-// absolute ImagesDir emits "C:/img/x.jpg", whose "C:" a browser reads as a URL
-// scheme. Only paths on different Windows volumes have no relative form; there
-// "" (keep ImagesDir) is the least-wrong answer left.
+// keeping ImagesDir verbatim would resolve against the wrong directory.
+// Paths on different Windows volumes use an absolute file URL.
 func imagesRefFor(images, dir, output string) string {
 	if images == "" {
 		return ""
@@ -294,7 +291,7 @@ func imagesRefFor(images, dir, output string) string {
 	}
 	rel, err := filepath.Rel(absDoc, absImages)
 	if err != nil {
-		return ""
+		return absImages
 	}
 	return rel
 }

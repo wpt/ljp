@@ -1,13 +1,13 @@
 package lj
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -241,96 +241,49 @@ func TestExistsCanceled(t *testing.T) {
 	}
 }
 
-func TestDownloadFile(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, "file content here")
-	}))
-	defer srv.Close()
-
-	c := newTestClient(srv.URL)
-
-	dir := t.TempDir()
-	dest := filepath.Join(dir, "test.dat")
-
-	// Download new file
-	err := c.downloadFile(context.Background(), srv.URL+"/file", dest)
-	if err != nil {
-		t.Fatalf("downloadFile: %v", err)
-	}
-
-	data, err := os.ReadFile(dest)
-	if err != nil {
-		t.Fatalf("ReadFile: %v", err)
-	}
-	if string(data) != "file content here" {
-		t.Errorf("content = %q, want %q", data, "file content here")
-	}
-}
-
-func TestDownloadFileSkipsExisting(t *testing.T) {
-	requestCount := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestCount++
-		fmt.Fprint(w, "new content")
-	}))
-	defer srv.Close()
-
-	c := newTestClient(srv.URL)
-
-	dir := t.TempDir()
-	dest := filepath.Join(dir, "existing.dat")
-
-	// Create existing file
-	os.WriteFile(dest, []byte("old content"), 0644)
-
-	err := c.downloadFile(context.Background(), srv.URL+"/file", dest)
-	if err != nil {
-		t.Fatalf("downloadFile: %v", err)
-	}
-
-	// File should NOT be overwritten
-	data, _ := os.ReadFile(dest)
-	if string(data) != "old content" {
-		t.Errorf("file was overwritten: %q", data)
-	}
-
-	if requestCount != 0 {
-		t.Errorf("made %d requests, expected 0 (skip)", requestCount)
-	}
-}
-
-// A 0-byte leftover from a crashed run must NOT be treated as 'done' — the
-// download has to re-fetch and atomically replace it.
-func TestDownloadFileRetriesZeroByteLeftover(t *testing.T) {
-	requestCount := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestCount++
-		fmt.Fprint(w, "real content")
-	}))
-	defer srv.Close()
-
-	c := &Client{
-		http:         http.DefaultClient,
-		baseURL:      srv.URL,
-		retryBackoff: 0,
-	}
-
-	dir := t.TempDir()
-	dest := filepath.Join(dir, "zerobyte.dat")
-
-	// 0-byte file like a crashed/incomplete prior run
-	os.WriteFile(dest, []byte{}, 0644)
-
-	if err := c.downloadFile(context.Background(), srv.URL+"/file", dest); err != nil {
-		t.Fatalf("downloadFile: %v", err)
-	}
-
-	data, _ := os.ReadFile(dest)
-	if string(data) != "real content" {
-		t.Errorf("content = %q, want %q", data, "real content")
-	}
-	if requestCount != 1 {
-		t.Errorf("made %d requests, expected 1", requestCount)
+func TestDownloadImageCache(t *testing.T) {
+	for _, state := range []string{"missing", "valid", "empty", "html"} {
+		t.Run(state, func(t *testing.T) {
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				w.Write(testPNG)
+			}))
+			defer srv.Close()
+			root, err := os.OpenRoot(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			const file = "cached.png"
+			switch state {
+			case "valid":
+				err = root.WriteFile(file, testPNG, 0644)
+			case "empty":
+				err = root.WriteFile(file, nil, 0644)
+			case "html":
+				err = root.WriteFile(file, []byte("<html>image host error</html>"), 0644)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := newTestClient(srv.URL)
+			name, err := client.downloadImage(context.Background(), root, "cached", srv.URL+"/photo")
+			if err != nil || name != file {
+				t.Fatalf("download = %q, %v, want %q", name, err, file)
+			}
+			content, err := root.ReadFile(file)
+			if err != nil || !bytes.Equal(content, testPNG) {
+				t.Fatalf("saved %d bytes, err=%v", len(content), err)
+			}
+			want := int32(1)
+			if state == "valid" {
+				want = 0
+			}
+			if calls := requests.Load(); calls != want {
+				t.Errorf("requests = %d, want %d", calls, want)
+			}
+		})
 	}
 }
 
@@ -345,5 +298,28 @@ func TestUnderscoreUsernameUsesCanonicalArchiveHost(t *testing.T) {
 	ids, err := ParseJournalIndex(strings.NewReader(archive), client.journalHost(user))
 	if err != nil || len(ids) != 1 || ids[0] != 12 {
 		t.Errorf("archive IDs = %v, err = %v, want [12]", ids, err)
+	}
+}
+
+func TestDownloadImageRepairsLegacyMismatchedExtension(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	data := []byte(`<svg xmlns="http://www.w3.org/2000/svg"/>`)
+	if err := root.WriteFile("legacy.jpg", data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	client := newTestClient("")
+	name, err := client.downloadImage(context.Background(), root, "legacy", "unsupported://old")
+	if err != nil || name != "legacy.svg" {
+		t.Fatalf("download = %q, %v", name, err)
+	}
+	for _, path := range []string{"legacy.jpg", name} {
+		got, err := root.ReadFile(path)
+		if err != nil || !bytes.Equal(got, data) {
+			t.Errorf("read %q = %q, %v", path, got, err)
+		}
 	}
 }

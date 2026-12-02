@@ -3,20 +3,16 @@ package lj
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/url"
-	"os"
 	"path"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/PuerkitoBio/goquery"
-	"golang.org/x/sync/errgroup"
 )
 
 var (
@@ -57,7 +53,6 @@ func ParsePost(ctx context.Context, client *Client, user string, id int) (*Post,
 		URL:    client.postURL(user, id),
 		Author: user,
 	}
-
 	// The byline can contain both the poster and the destination community.
 	// Scope the lookup to the entry header so names in the body or replies
 	// cannot override the author.
@@ -95,7 +90,13 @@ func ParsePost(ctx context.Context, client *Client, user string, id int) (*Post,
 		// Skip image download for text output — the rewritten <img src> would be
 		// thrown away by the plain-text conversion anyway.
 		if client.ImagesDir != "" && format != FormatText {
-			bodyHTML = downloadImages(ctx, client, bodyHTML)
+			pageURL := post.URL
+			if resp.Request != nil && resp.Request.URL != nil {
+				pageURL = resp.Request.URL.String()
+			}
+			images := newImageArchive(client, pageURL)
+			defer images.close()
+			bodyHTML, post.imageDownloadFailed = images.rewriteBody(ctx, bodyHTML)
 		}
 		post.Body = formatBody(format, bodyHTML)
 	} else {
@@ -125,6 +126,9 @@ func ParsePost(ctx context.Context, client *Client, user string, id int) (*Post,
 		post.OG = og
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return post, nil
 }
 
@@ -217,249 +221,6 @@ func extractJSONFrom(html []byte, from int) (js []byte, next int, err error) {
 		}
 	}
 	return nil, next, fmt.Errorf("unmatched braces in Site.page")
-}
-
-// imageExts is the set of image file extensions we recognise, in the order
-// findExistingImage probes them (.jpg first — it's the default guess).
-var imageExts = []string{".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".bmp"}
-
-// imageExtAllowlist is imageExts as a set: extensions accepted verbatim from
-// the URL path. Anything outside is treated as missing-extension (guessed) so
-// the Content-Type fallback can correct it. Also caps weird URLs like
-// /foo.<1MB-of-junk> from producing pathological filenames.
-var imageExtAllowlist = func() map[string]bool {
-	m := make(map[string]bool, len(imageExts))
-	for _, e := range imageExts {
-		m[e] = true
-	}
-	return m
-}()
-
-// downloadImages finds all <img src> in HTML, downloads images concurrently
-// into client.ImagesDir, and rewrites src to client.imagesRef()/{name} so the
-// resulting HTML resolves to the downloaded copy when opened in a browser.
-// Skips data:/javascript:/vbscript: URIs and non-http(s) URLs so they don't
-// burn retries against an unsupported scheme.
-func downloadImages(ctx context.Context, client *Client, html string) string {
-	// Fast path: most comment bodies (and many posts) carry no images at all —
-	// skip the DOM parse and image-dir setup entirely.
-	if !strings.Contains(strings.ToLower(html), "<img") {
-		return html
-	}
-	log := client.log()
-	if err := os.MkdirAll(client.ImagesDir, 0755); err != nil {
-		log.Warn("mkdir failed", "dir", client.ImagesDir, "err", err)
-		return html
-	}
-
-	root, err := os.OpenRoot(client.ImagesDir)
-	if err != nil {
-		log.Warn("open root failed", "dir", client.ImagesDir, "err", err)
-		return html
-	}
-	defer root.Close()
-
-	doc, err := goquery.NewDocumentFromReader(strings.NewReader("<div>" + html + "</div>"))
-	if err != nil {
-		return html
-	}
-
-	type job struct {
-		sels       []*goquery.Selection // all <img> with this src — share one download
-		fetchURL   string               // URL to GET (// normalized to https:)
-		filename   string
-		hash       string
-		extGuessed bool // true when URL had no extension; name comes from Content-Type
-		resolved   bool // already on disk from a prior run — skip download, just rewrite
-	}
-	var jobs []job
-	bySrc := map[string]int{} // cleaned src → jobs index (dedup so duplicate <img> don't race)
-	doc.Find("img[src]").Each(func(_ int, s *goquery.Selection) {
-		// Browsers tolerate leading/trailing whitespace in src; hand-written old
-		// posts contain it. Trim before parsing or url.Parse rejects it.
-		rawSrc, _ := s.Attr("src")
-		src := strings.TrimSpace(rawSrc)
-		if src == "" {
-			return
-		}
-		// Dedup: multiple <img src=X> in the same post download once.
-		if idx, ok := bySrc[src]; ok {
-			jobs[idx].sels = append(jobs[idx].sels, s)
-			return
-		}
-		// Hard-block embedded/dangerous schemes before any network work.
-		lower := strings.ToLower(src)
-		if strings.HasPrefix(lower, "data:") ||
-			strings.HasPrefix(lower, "javascript:") ||
-			strings.HasPrefix(lower, "vbscript:") {
-			return
-		}
-		// Protocol-relative URLs (//host/pic.jpg) were a common embedding style
-		// in 2010s posts and carry their host — fetch them over https rather than
-		// silently dropping the image and leaving a file:// -breaking src.
-		fetchURL := src
-		if strings.HasPrefix(src, "//") {
-			fetchURL = "https:" + src
-		}
-		u, err := url.Parse(fetchURL)
-		if err != nil {
-			return
-		}
-		if u.Scheme != "http" && u.Scheme != "https" {
-			return // skip bare-relative or unsupported-scheme URLs
-		}
-		hash := fmt.Sprintf("%x", sha256.Sum256([]byte(src)))[:16]
-		ext := strings.ToLower(path.Ext(u.Path))
-		guessed := false
-		// Apply an allowlist — anything weird gets its name from the response
-		// Content-Type instead, so we never end up with {hash}.html /
-		// {hash}.<1MB-of-junk> / {hash}.exe on disk. Allowlist also caps
-		// length implicitly (longest entry is ".jpeg").
-		if !imageExtAllowlist[ext] {
-			ext = ".jpg"
-			guessed = true
-		}
-		filename := hash + ext
-		resolved := false
-		// A prior run (or another body processed earlier in this run) may have
-		// saved this extension-less image under its real extension. Probe known
-		// siblings so it isn't re-downloaded forever.
-		if guessed {
-			if existing := findExistingImage(root, hash); existing != "" {
-				filename = existing
-				resolved = true
-			}
-		}
-		bySrc[src] = len(jobs)
-		jobs = append(jobs, job{
-			sels:       []*goquery.Selection{s},
-			fetchURL:   fetchURL,
-			filename:   filename,
-			hash:       hash,
-			extGuessed: guessed && !resolved,
-			resolved:   resolved,
-		})
-	})
-
-	// Download concurrently — bounded by client.HTTPConcurrency, which matches
-	// the Transport's MaxConnsPerHost so we don't queue more sockets than exist.
-	// Each goroutine writes only to its own index in ok[]/jobs[], so no mutex
-	// is needed.
-	eg, ectx := errgroup.WithContext(ctx)
-	eg.SetLimit(client.concurrency())
-	ok := make([]bool, len(jobs))
-	for i, j := range jobs {
-		if j.resolved {
-			ok[i] = true // already on disk from a prior run; just rewrite the src
-			continue
-		}
-		eg.Go(func() error {
-			if !j.extGuessed {
-				if _, err := client.downloadInto(ectx, root, j.fetchURL, j.filename); err != nil {
-					log.Warn("image download failed", "url", j.fetchURL, "err", err)
-					return nil
-				}
-				ok[i] = true
-				return nil
-			}
-			// Extension-less URL: pick the final name from the response
-			// Content-Type BEFORE the tmp file is promoted, so the image never
-			// exists on disk under a wrong name. Concurrent downloads of the
-			// same URL (e.g. from comment pages fetched in parallel) then
-			// converge on the same final name instead of racing a rename.
-			reuse := ""
-			final, err := client.downloadIntoAs(ectx, root, j.fetchURL,
-				func() (int64, bool) {
-					// Another concurrently-processed body may have completed
-					// this image under any known extension — reuse it.
-					if name := findExistingImage(root, j.hash); name != "" {
-						reuse = name
-						return 1, true
-					}
-					return 0, false
-				},
-				func(ct string) string {
-					if ext := extFromContentType(ct); ext != "" {
-						return j.hash + ext
-					}
-					return j.filename // default {hash}.jpg guess
-				},
-			)
-			if err != nil {
-				log.Warn("image download failed", "url", j.fetchURL, "err", err)
-				return nil
-			}
-			switch {
-			case final != "":
-				jobs[i].filename = final
-			case reuse != "":
-				jobs[i].filename = reuse
-			}
-			ok[i] = true
-			return nil
-		})
-	}
-	_ = eg.Wait()
-
-	// Rewrite src after all downloads settle (goquery mutation isn't goroutine-safe).
-	okCount := 0
-	for i := range jobs {
-		if !ok[i] {
-			continue
-		}
-		okCount++
-		// imagesRef, not ImagesDir: the src has to resolve relative to wherever
-		// this body gets saved, which only the caller knows (see Client.ImagesRef).
-		newSrc := filepath.ToSlash(filepath.Join(client.imagesRef(), jobs[i].filename))
-		for _, sel := range jobs[i].sels {
-			sel.SetAttr("src", newSrc)
-		}
-	}
-	if len(jobs) > 0 {
-		log.Debug("image download summary", "total", len(jobs), "ok", okCount, "failed", len(jobs)-okCount)
-	}
-
-	result, _ := doc.Find("div").First().Html()
-	return result
-}
-
-// findExistingImage returns the name of an already-downloaded image for hash,
-// if any sibling {hash}.<ext> exists with non-zero size. Lets a run reuse a
-// file that a prior run (or another body in this run) saved under its real
-// Content-Type-derived extension instead of re-downloading it.
-func findExistingImage(root *os.Root, hash string) string {
-	for _, ext := range imageExts {
-		name := hash + ext
-		if st, err := root.Stat(name); err == nil && st.Size() > 0 {
-			return name
-		}
-	}
-	return ""
-}
-
-// extFromContentType maps a Content-Type header to a file extension.
-// Returns "" when the type isn't a known image. SVG is intentionally
-// excluded because RenderPost's sanitizer rejects data:image/svg URLs;
-// keeping .svg files would invite confusion.
-func extFromContentType(ct string) string {
-	if i := strings.Index(ct, ";"); i >= 0 {
-		ct = ct[:i]
-	}
-	switch strings.TrimSpace(strings.ToLower(ct)) {
-	case "image/png":
-		return ".png"
-	case "image/jpeg", "image/jpg":
-		return ".jpg"
-	case "image/gif":
-		return ".gif"
-	case "image/webp":
-		return ".webp"
-	case "image/avif":
-		return ".avif"
-	case "image/bmp", "image/x-ms-bmp":
-		return ".bmp"
-	}
-	return ""
 }
 
 // ParsePostURL extracts (user, id) from a LiveJournal post URL. Accepts

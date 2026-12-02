@@ -32,7 +32,8 @@ type Post struct {
 	Comments []*Comment `json:"comments,omitempty"`
 
 	// replyCountKnown records an explicit, valid replycount from Site.page.
-	replyCountKnown bool
+	replyCountKnown     bool
+	imageDownloadFailed bool
 }
 
 // NoReplies reports whether the post page said the post has no comments, in
@@ -40,6 +41,24 @@ type Post struct {
 // unknown — Site.page missing from the page, or a Post decoded from JSON.
 func (p *Post) NoReplies() bool {
 	return p.replyCountKnown && p.ReplyCount == 0
+}
+
+// HasMissingImages reports whether an image download failed while parsing the
+// post or its attached comments. Failed sources are kept in the result.
+func (p *Post) HasMissingImages() bool {
+	if p.imageDownloadFailed {
+		return true
+	}
+	return hasMissingCommentImages(p.Comments)
+}
+
+func hasMissingCommentImages(comments []*Comment) bool {
+	for _, c := range comments {
+		if c != nil && (c.imageDownloadFailed || hasMissingCommentImages(c.Children)) {
+			return true
+		}
+	}
+	return false
 }
 
 // OGMeta is OpenGraph metadata extracted from the post's <meta property="og:*">.
@@ -71,7 +90,8 @@ type Comment struct {
 	// (it calls BuildCommentTree internally), so Children is populated there.
 	// Run BuildCommentTree yourself only on a flat list you assembled — never on
 	// ParseComments output, or the nesting is flattened away.
-	Children []*Comment `json:"children,omitempty"`
+	Children            []*Comment `json:"children,omitempty"`
+	imageDownloadFailed bool
 }
 
 // rawComment is one entry of a comments array — __rpc_get_thread's JSON or

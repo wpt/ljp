@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -228,7 +230,7 @@ func TestRenderedArchiveImagesResolve(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/pic.jpg") {
 			w.Header().Set("Content-Type", "image/jpeg")
-			w.Write([]byte("FAKE_IMAGE"))
+			png.Encode(w, image.NewGray(image.Rect(0, 0, 1, 1)))
 			return
 		}
 		fmt.Fprintf(w, `<html><head><meta property="og:title" content="p"/></head><body>

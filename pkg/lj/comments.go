@@ -59,7 +59,7 @@ func ParseComments(ctx context.Context, client *Client, user string, id int) ([]
 			return nil, err
 		}
 	}
-	comments, err := convertComments(ctx, client, raw)
+	comments, err := convertComments(ctx, client, client.postURL(user, id), raw)
 	if err != nil {
 		return nil, err
 	}
@@ -314,31 +314,40 @@ func fetchFlatPage(ctx context.Context, client *Client, user string, id, page in
 // image download is per body. Output is sorted by talkid — chronological — so
 // BuildCommentTree yields roots and siblings in posting order regardless of
 // the order pages and expansions arrived in.
-func convertComments(ctx context.Context, client *Client, raw []rawComment) ([]*Comment, error) {
+func convertComments(ctx context.Context, client *Client, pageURL string, raw []rawComment) ([]*Comment, error) {
 	slices.SortStableFunc(raw, func(a, b rawComment) int { return a.TalkID - b.TalkID })
 	format := client.effectiveFormat()
+	var images *imageArchive
+	if client.ImagesDir != "" && format != FormatText {
+		images = newImageArchive(client, pageURL)
+		defer images.close()
+	}
 	out := make([]*Comment, len(raw))
 	eg, ectx := errgroup.WithContext(ctx)
 	eg.SetLimit(client.concurrency())
 	for i, rc := range raw {
 		eg.Go(func() error {
-			article := unwrapAwayLinks(rc.Article)
-			// Skipped for FormatText: the rewritten src would be discarded.
-			if client.ImagesDir != "" && format != FormatText {
-				article = downloadImages(ectx, client, article)
+			article, userpic := unwrapAwayLinks(rc.Article), rc.Userpic
+			var bodyFailed, avatarFailed bool
+			if rc.Deleted != 0 {
+				article, userpic = "", ""
+			} else if images != nil {
+				article, bodyFailed = images.rewriteBody(ectx, article)
+				userpic, avatarFailed = images.localize(ectx, userpic)
 			}
 			out[i] = &Comment{
-				ID:       rc.DTalkID,
-				TalkID:   rc.TalkID,
-				ParentID: rc.Parent,
-				Author:   rc.DName,
-				Username: rc.UName,
-				Date:     rc.CTime,
-				DateUnix: rc.CTimeTS,
-				Body:     formatBody(format, article),
-				Subject:  rc.Subject,
-				Userpic:  rc.Userpic,
-				Deleted:  rc.Deleted != 0,
+				ID:                  rc.DTalkID,
+				TalkID:              rc.TalkID,
+				ParentID:            rc.Parent,
+				Author:              rc.DName,
+				Username:            rc.UName,
+				Date:                rc.CTime,
+				DateUnix:            rc.CTimeTS,
+				Body:                formatBody(format, article),
+				Subject:             rc.Subject,
+				Userpic:             userpic,
+				Deleted:             rc.Deleted != 0,
+				imageDownloadFailed: bodyFailed || avatarFailed,
 			}
 			return nil
 		})

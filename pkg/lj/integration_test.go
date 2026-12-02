@@ -423,7 +423,7 @@ func TestGetRetryCanceledDuringBackoff(t *testing.T) {
 func TestDownloadImages(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/jpeg")
-		w.Write([]byte("FAKE_IMAGE_DATA"))
+		w.Write(testPNG)
 	}))
 	defer srv.Close()
 
@@ -454,7 +454,7 @@ func TestDownloadImagesContentTypeFixesExtension(t *testing.T) {
 	// src) should end in .png, not the default .jpg fallback.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
-		w.Write([]byte("FAKE_PNG"))
+		w.Write(testPNG)
 	}))
 	defer srv.Close()
 
@@ -485,7 +485,7 @@ func TestDownloadImagesContentTypeFixesExtension(t *testing.T) {
 func TestDownloadImagesRefPrefix(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/jpeg")
-		w.Write([]byte("FAKE"))
+		w.Write(testPNG)
 	}))
 	defer srv.Close()
 
@@ -520,7 +520,7 @@ func TestDownloadImagesRefPrefix(t *testing.T) {
 func TestDownloadImagesRefDefaultsToDir(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/jpeg")
-		w.Write([]byte("FAKE"))
+		w.Write(testPNG)
 	}))
 	defer srv.Close()
 
@@ -540,7 +540,7 @@ func TestDownloadImagesSkipsDataURI(t *testing.T) {
 	var requestCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestCount.Add(1)
-		w.Write([]byte("real"))
+		w.Write(testPNG)
 	}))
 	defer srv.Close()
 
@@ -572,7 +572,7 @@ func TestDownloadImagesDedupsDuplicateSrc(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestCount.Add(1)
 		w.Header().Set("Content-Type", "image/jpeg")
-		w.Write([]byte("FAKE"))
+		w.Write(testPNG)
 	}))
 	defer srv.Close()
 
@@ -595,14 +595,19 @@ func TestDownloadImagesDedupsDuplicateSrc(t *testing.T) {
 	if strings.Contains(result, srv.URL) {
 		t.Errorf("server URL still present after rewrite: %s", result)
 	}
-	if c := strings.Count(result, `src="`+filepath.ToSlash(dir)); c != 2 {
+	if c := strings.Count(result, `src="`+client.imageReference(entries[0].Name())+`"`); c != 2 {
 		t.Errorf("expected both <img> rewritten to local path, found %d (result: %s)", c, result)
 	}
 }
 
 func TestDownloadImagesSkipsOnError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(404)
+		switch r.URL.Path {
+		case "/missing.jpg":
+			http.NotFound(w, r)
+		case "/error.jpg":
+			fmt.Fprint(w, "<html>image host error</html>")
+		}
 	}))
 	defer srv.Close()
 
@@ -610,12 +615,51 @@ func TestDownloadImagesSkipsOnError(t *testing.T) {
 	client := newTestClient(srv.URL)
 	client.ImagesDir = dir
 
-	html := fmt.Sprintf(`<img src="%s/missing.jpg">`, srv.URL)
-	result := downloadImages(context.Background(), client, html)
+	html := fmt.Sprintf(`<img src="%s/missing.jpg"><img src="%s/error.jpg"><img src="%s/empty.jpg">`, srv.URL, srv.URL, srv.URL)
+	archive := newImageArchive(client, "")
+	defer archive.close()
+	result, failed := archive.rewriteBody(context.Background(), html)
+	if !failed || strings.Count(result, srv.URL) != 3 {
+		t.Errorf("expected three remote links and a failure flag, got %s (failed=%t)", result, failed)
+	}
+	if files, err := os.ReadDir(dir); len(files) != 0 || err != nil {
+		t.Fatalf("saved files = %v, err = %v", files, err)
+	}
+}
 
-	// Image download failed — src should remain unchanged
-	if !strings.Contains(result, srv.URL) {
-		t.Errorf("expected original URL preserved on error, got: %s", result)
+func TestParsePostArchivesAlternateBodyAndResponsiveImages(t *testing.T) {
+	var downloads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/photo.png":
+			downloads.Add(1)
+			w.Write(testPNG)
+		case "/large.jpg":
+			downloads.Add(1)
+			w.Header().Set("Content-Type", "image/jpeg")
+			fmt.Fprint(w, `<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>`)
+		default:
+			fmt.Fprint(w, `<h1>test</h1><div class="b-singlepost-body entry-content">
+				<picture><source srcset="/photo.png 640w, /large.jpg 960w">
+				<img data-src="../photo.png" srcset="data:image/png;base64,AAAA 1x, /large.jpg 2x"></picture>
+				</div>`)
+		}
+	}))
+	defer srv.Close()
+	client := newTestClient(srv.URL + "/%s")
+	client.ImagesDir = t.TempDir()
+	client.ImagesRef = "../img #100%"
+	post, err := ParsePost(context.Background(), client, "testuser", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`src="../img%20%23100%25/`, `.svg 960w`, `.svg 2x`, `data:image/png;base64,AAAA 1x`} {
+		if !strings.Contains(post.Body, want) {
+			t.Errorf("body missing %q: %s", want, post.Body)
+		}
+	}
+	if post.HasMissingImages() || downloads.Load() != 2 {
+		t.Fatalf("missing=%t downloads=%d, want complete after two downloads", post.HasMissingImages(), downloads.Load())
 	}
 }
 
@@ -624,7 +668,7 @@ func TestDownloadImagesProtocolRelative(t *testing.T) {
 	// TLS server because the URL is normalized to https://.
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/jpeg")
-		w.Write([]byte("FAKE_IMAGE"))
+		w.Write(testPNG)
 	}))
 	defer srv.Close()
 
@@ -652,7 +696,7 @@ func TestDownloadImagesReusesRenamedExtension(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n.Add(1)
 		w.Header().Set("Content-Type", "image/png")
-		w.Write([]byte("FAKE_PNG"))
+		w.Write(testPNG)
 	}))
 	defer srv.Close()
 
@@ -912,17 +956,19 @@ func TestFetchPostIndex(t *testing.T) {
 // TestParseCommentsDownloadsImages: with ImagesDir set, images embedded in
 // comment bodies are downloaded and their src rewritten, same as post bodies.
 func TestParseCommentsDownloadsImages(t *testing.T) {
+	var images atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/pic.png" {
+			images.Add(1)
 			w.Header().Set("Content-Type", "image/png")
-			w.Write([]byte("FAKE_PNG"))
+			w.Write(testPNG)
 			return
 		}
 		// __rpc_get_thread page: one comment whose article embeds an image.
 		// The image URL is built from r.Host so the handler needs no closure
 		// over the server URL.
 		imgURL := "http://" + r.Host + "/pic.png"
-		fmt.Fprint(w, threadJSON(1, fmt.Sprintf(`{"article":"look: <img src='%s'>","uname":"u1","dname":"User One","talkid":100,"dtalkid":1000,"level":1,"loaded":1,"ctime":"January 1 2020, 12:00:00 UTC","ctime_ts":1577836800,"deleted":0}`, imgURL)))
+		fmt.Fprint(w, threadJSON(1, fmt.Sprintf(`{"article":"look: <img src='%s'>","userpic":"/pic.png","uname":"u1","dname":"User One","talkid":100,"dtalkid":1000,"level":1,"loaded":1,"ctime":"January 1 2020, 12:00:00 UTC","ctime_ts":1577836800,"deleted":0}`, imgURL)))
 	}))
 	defer srv.Close()
 
@@ -951,6 +997,12 @@ func TestParseCommentsDownloadsImages(t *testing.T) {
 	}
 	if filepath.Ext(entries[0].Name()) != ".png" {
 		t.Errorf("downloaded file = %s, want .png extension", entries[0].Name())
+	}
+	if got, want := comments[0].Userpic, client.imageReference(entries[0].Name()); got != want {
+		t.Errorf("avatar = %q, want %q", got, want)
+	}
+	if images.Load() != 1 {
+		t.Errorf("image requests = %d, want 1 for inline image and avatar", images.Load())
 	}
 }
 

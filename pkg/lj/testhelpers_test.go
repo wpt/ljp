@@ -1,12 +1,31 @@
 package lj
 
 import (
+	"bytes"
+	"context"
 	"fmt"
+	"image"
+	"image/png"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 )
+
+var testPNG = func() []byte {
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewGray(image.Rect(0, 0, 1, 1))); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
+}()
+
+func downloadImages(ctx context.Context, client *Client, body string) string {
+	archive := newImageArchive(client, "")
+	defer archive.close()
+	result, _ := archive.rewriteBody(ctx, body)
+	return result
+}
 
 // Shared test helpers, fixtures, and clients. Lives in its own file so edits
 // to integration_test.go (which is the largest test file) don't accidentally

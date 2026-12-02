@@ -8,10 +8,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 )
 
@@ -43,11 +41,6 @@ type StatusError struct {
 func (e *StatusError) Error() string {
 	return fmt.Sprintf("HTTP %d for %s", e.Code, e.URL)
 }
-
-// tmpCounter makes per-download temp filenames unique so two concurrent
-// downloads of the same target (e.g. one image URL referenced by several posts
-// fetched in parallel) never share a {name}.tmp and race on create/rename.
-var tmpCounter atomic.Uint64
 
 // HTTPConcurrency is the default cap on simultaneous connections to one host,
 // also used as the default fan-out width for parallel page/post fetches. 40 was
@@ -410,129 +403,6 @@ func (c *Client) Exists(ctx context.Context, url string) (bool, error) {
 	}
 	resp.Body.Close()
 	return resp.StatusCode == http.StatusOK, nil
-}
-
-// downloadCore is the shared implementation of the download helpers.
-// `existing` reports current file size and whether it exists (size 0 + exists
-// counts as incomplete and is retried — a 0-byte leftover from a crashed run
-// must not be treated as "done"). `create` opens the temp file for writing.
-// `finalize` atomically promotes the temp file to its final name; it receives
-// the response Content-Type so the final name can be derived from the server's
-// MIME hint (see downloadIntoAs). Splitting these closures lets us share the
-// body for both raw-filesystem and *os.Root code paths without duplicating the
-// GET + io.Copy + rename block.
-//
-// Returns the response Content-Type alongside the error. An empty string is
-// returned when the file was skipped (already present) or the response
-// carried no Content-Type header.
-func (c *Client) downloadCore(
-	ctx context.Context,
-	url string,
-	existing func() (size int64, ok bool),
-	create func() (io.WriteCloser, error),
-	finalize func(contentType string) error,
-	cleanup func(),
-) (string, error) {
-	if size, ok := existing(); ok && size > 0 {
-		return "", nil
-	}
-	resp, err := c.Get(ctx, url)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	contentType := resp.Header.Get("Content-Type")
-
-	f, err := create()
-	if err != nil {
-		return contentType, err
-	}
-	if _, err := io.Copy(f, resp.Body); err != nil {
-		f.Close()
-		cleanup()
-		return contentType, err
-	}
-	if err := f.Close(); err != nil {
-		cleanup()
-		return contentType, err
-	}
-	if err := finalize(contentType); err != nil {
-		cleanup()
-		return contentType, err
-	}
-	return contentType, nil
-}
-
-// downloadFile downloads a URL to a local file. Skips if a non-empty file
-// already exists; writes through a {dest}.tmp + rename so a crashed/cancelled
-// run leaves no half-written file at destPath. Unexported because the
-// production image pipeline uses downloadInto (sandboxed via *os.Root); this
-// helper exists for tests covering the shared downloadCore primitive.
-func (c *Client) downloadFile(ctx context.Context, url, destPath string) error {
-	tmp := fmt.Sprintf("%s.%d.tmp", destPath, tmpCounter.Add(1))
-	_, err := c.downloadCore(
-		ctx, url,
-		func() (int64, bool) {
-			st, err := os.Stat(destPath)
-			if err != nil {
-				return 0, false
-			}
-			return st.Size(), true
-		},
-		func() (io.WriteCloser, error) { return os.Create(tmp) },
-		func(string) error { return os.Rename(tmp, destPath) },
-		func() { os.Remove(tmp) },
-	)
-	return err
-}
-
-// downloadInto downloads URL into root/name with the same skip-non-empty +
-// tmp+rename semantics as downloadFile. Using *os.Root keeps writes sandboxed
-// inside the root — name cannot escape via "..", absolute paths, or symlinks
-// pointing outside. Returns the response Content-Type.
-func (c *Client) downloadInto(ctx context.Context, root *os.Root, url, name string) (string, error) {
-	tmp := fmt.Sprintf("%s.%d.tmp", name, tmpCounter.Add(1))
-	return c.downloadCore(
-		ctx, url,
-		func() (int64, bool) {
-			st, err := root.Stat(name)
-			if err != nil {
-				return 0, false
-			}
-			return st.Size(), true
-		},
-		func() (io.WriteCloser, error) { return root.Create(tmp) },
-		func(string) error { return root.Rename(tmp, name) },
-		func() { root.Remove(tmp) },
-	)
-}
-
-// downloadIntoAs downloads URL into root like downloadInto, but the final
-// filename is chosen from the response Content-Type by nameFor once headers
-// arrive: the temp file is renamed directly to that name. This lets callers
-// place extension-guessed downloads straight under their real extension with
-// no post-hoc rename — concurrent downloads of the same URL converge on the
-// same final name instead of racing a rename window (during which a sibling
-// goroutine could observe, and rewrite an <img src> to, a name about to
-// vanish). `existing` is the caller's skip probe (return ok with size > 0 to
-// skip). Returns the final name used; "" when the download was skipped.
-func (c *Client) downloadIntoAs(ctx context.Context, root *os.Root, url string, existing func() (int64, bool), nameFor func(contentType string) string) (string, error) {
-	tmp := fmt.Sprintf("dl.%d.tmp", tmpCounter.Add(1))
-	var final string
-	_, err := c.downloadCore(
-		ctx, url,
-		existing,
-		func() (io.WriteCloser, error) { return root.Create(tmp) },
-		func(ct string) error {
-			final = nameFor(ct)
-			return root.Rename(tmp, final)
-		},
-		func() { root.Remove(tmp) },
-	)
-	if err != nil {
-		return "", err
-	}
-	return final, nil
 }
 
 func (c *Client) postURL(user string, id int) string {
