@@ -12,6 +12,7 @@
   .comments { margin-top: 2em; border-top: 1px solid #ccc; padding-top: 1em; }
   .comment { margin-left: 0; padding: 0.5em 0; border-bottom: 1px solid #eee; }
   .comment .author { font-weight: bold; }
+  .comment .avatar { object-fit: cover; vertical-align: middle; margin-right: 0.25em; }
   .comment .date { color: #888; font-size: 0.85em; }
   .comment .body { margin-top: 0.3em; }
   .children { margin-left: 1.5em; border-left: 2px solid #ddd; padding-left: 0.5em; }
@@ -40,7 +41,8 @@
 {{- if .Deleted}}
   <div class="body">deleted comment</div>
 {{- else}}
-  <span class="author">{{.Author}}</span> <span class="date"><a href="#t{{.ID}}">{{.Date}}</a></span>
+  {{if .Userpic}}<img class="avatar" src="{{avatarURL .Userpic}}" width="32" height="32" alt="" loading="lazy">{{end}}
+  <span class="author">{{if .Author}}{{.Author}}{{else}}{{.Username}}{{end}}</span> <span class="date"><a href="#t{{.ID}}">{{.Date}}</a></span>
   {{if .Subject}}<div><em>{{.Subject}}</em></div>{{end}}
   <div class="body">{{.Body | safeHTML}}</div>
 {{- end}}

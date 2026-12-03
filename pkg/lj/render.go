@@ -19,6 +19,14 @@ var funcMap = template.FuncMap{
 	// surprise script execution if you open a downloaded post in a browser.
 	"safeHTML":      func(s string) template.HTML { return template.HTML(sanitizeHTML(s)) },
 	"countComments": CountComments,
+	// Allow absolute file links when the archive and media are on different
+	// Windows volumes. Other avatar URLs use the normal template filtering.
+	"avatarURL": func(s string) any {
+		if strings.HasPrefix(s, "file://") {
+			return template.URL(s)
+		}
+		return s
+	},
 }
 
 var postTmpl = template.Must(
