@@ -647,10 +647,11 @@ func fetchAndWrite(ctx context.Context, client *lj.Client, user string, id int, 
 	if comments && !post.NoReplies() {
 		post.Comments, err = lj.ParseComments(ctx, client, user, id)
 		if err != nil {
-			if ctx.Err() != nil {
+			if fatalOnError || ctx.Err() != nil {
 				return fmt.Errorf("comments for %d: %w", id, err)
 			}
 			fmt.Fprintf(os.Stderr, "Warning: comments for %d: %v\n", id, err)
+			return nil
 		}
 	}
 
