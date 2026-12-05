@@ -74,7 +74,7 @@ func TestImagesRefForMixedAbsolute(t *testing.T) {
 }
 
 func TestScanExistingPostsMissingDir(t *testing.T) {
-	ids, err := scanExistingPosts(filepath.Join(t.TempDir(), "does-not-exist"), ".json")
+	ids, err := scanExistingPosts(filepath.Join(t.TempDir(), "does-not-exist"), ".json", archiveOptions{}, false)
 	if err != nil {
 		t.Fatalf("missing dir should not error, got: %v", err)
 	}
@@ -84,7 +84,7 @@ func TestScanExistingPostsMissingDir(t *testing.T) {
 }
 
 func TestScanExistingPostsEmpty(t *testing.T) {
-	ids, err := scanExistingPosts(t.TempDir(), ".json")
+	ids, err := scanExistingPosts(t.TempDir(), ".json", archiveOptions{}, false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -123,7 +123,7 @@ func TestScanExistingPostsMixed(t *testing.T) {
 
 	// Only the current output format counts: a .json archive must not suppress
 	// a --render (.html) run, and vice versa.
-	ids, err := scanExistingPosts(dir, ".json")
+	ids, err := scanExistingPosts(dir, ".json", archiveOptions{}, false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -137,7 +137,7 @@ func TestScanExistingPostsMixed(t *testing.T) {
 		t.Error("subdir file 99.json should not be marked done")
 	}
 
-	htmlIDs, err := scanExistingPosts(dir, ".html")
+	htmlIDs, err := scanExistingPosts(dir, ".html", archiveOptions{}, false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

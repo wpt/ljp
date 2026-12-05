@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -255,7 +256,7 @@ func TestRenderedArchiveImagesResolve(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParsePost: %v", err)
 	}
-	onPost, err := makePostWriter("posts", false, true) // render=true
+	onPost, err := makePostWriter("posts", false, true, archiveOptions{}) // render=true
 	if err != nil {
 		t.Fatalf("makePostWriter: %v", err)
 	}
@@ -450,7 +451,7 @@ func TestFetchAndWrite_PostFailureIsWarning(t *testing.T) {
 	client.SetConcurrency(2)
 
 	dir := t.TempDir()
-	writer, err := makePostWriter(dir, false, false)
+	writer, err := makePostWriter(dir, false, false, archiveOptions{})
 	if err != nil {
 		t.Fatalf("makePostWriter: %v", err)
 	}
@@ -481,7 +482,7 @@ func TestFetchAndWriteCancelledIsFatal(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	writer, err := makePostWriter(t.TempDir(), false, false)
+	writer, err := makePostWriter(t.TempDir(), false, false, archiveOptions{})
 	if err != nil {
 		t.Fatalf("makePostWriter: %v", err)
 	}
@@ -503,7 +504,7 @@ func TestFetchAndWriteFatalOnError(t *testing.T) {
 	client := lj.NewClient()
 	client.SetBaseURL(srv.URL + "/%s")
 
-	writer, err := makePostWriter(t.TempDir(), false, false)
+	writer, err := makePostWriter(t.TempDir(), false, false, archiveOptions{})
 	if err != nil {
 		t.Fatalf("makePostWriter: %v", err)
 	}
@@ -922,5 +923,89 @@ func TestRunLatestWithCommentsResumeKeepsNewest(t *testing.T) {
 				t.Fatalf("saved %v, want post 3", got)
 			}
 		})
+	}
+}
+
+func TestResumeRetriesFailedImages(t *testing.T) {
+	for _, ext := range []string{".json", ".html"} {
+		t.Run(ext, func(t *testing.T) {
+			var available atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/photo" {
+					if !available.Load() {
+						http.NotFound(w, r)
+						return
+					}
+					png.Encode(w, image.NewGray(image.Rect(0, 0, 1, 1)))
+					return
+				}
+				fmt.Fprint(w, `<div class="aentry-post__text"><img src="/photo"></div>`)
+			}))
+			defer srv.Close()
+			dir := t.TempDir()
+			client := lj.NewClient()
+			client.SetBaseURL(srv.URL + "/%s")
+			client.ImagesDir = filepath.Join(dir, "img")
+			client.ImagesRef = "img"
+			opts := archiveOptionsFor(client, false)
+			writer, err := makePostWriter(dir, false, ext == ".html", opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			initial := filepath.Join(dir, "5"+ext)
+			if err := os.WriteFile(initial, []byte("old post"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			for _, complete := range []bool{false, false, true} {
+				ids, err := scanExistingPosts(dir, ext, opts, false)
+				if err != nil || ids[5] != complete {
+					t.Fatalf("resume IDs = %v, err = %v, want completed=%t", ids, err, complete)
+				}
+				if complete {
+					continue
+				}
+				if err := fetchAndWrite(context.Background(), client, "testuser", 5, false, true, writer); err != nil {
+					t.Fatal(err)
+				}
+				available.Store(true)
+			}
+		})
+	}
+}
+
+func TestBulkFetchLeavesFailedCommentsEligibleForResume(t *testing.T) {
+	var available atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/__rpc_get_thread") || r.URL.Query().Get("view") == "flat" {
+			if !available.Load() {
+				http.Error(w, "unavailable", http.StatusForbidden)
+				return
+			}
+			fmt.Fprint(w, `{"replycount":1,"comments":[{"article":"reply","dtalkid":100,"loaded":1}]}`)
+			return
+		}
+		fmt.Fprint(w, `<div class="aentry-post__text">post</div><script>Site.page = {}</script>`)
+	}))
+	defer srv.Close()
+	client := lj.NewClient()
+	client.SetBaseURL(srv.URL + "/%s")
+	dir := t.TempDir()
+	opts := archiveOptionsFor(client, true)
+	writer, err := makePostWriter(dir, false, false, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, complete := range []bool{false, true} {
+		available.Store(complete)
+		if err := fetchAndWrite(context.Background(), client, "testuser", 5, true, false, writer); err != nil {
+			t.Fatal(err)
+		}
+		ids, err := scanExistingPosts(dir, ".json", opts, true)
+		if err != nil || ids[5] != complete {
+			t.Fatalf("resume IDs = %v, err = %v, want completed=%t", ids, err, complete)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "5.json")); !complete && !os.IsNotExist(err) {
+			t.Fatalf("incomplete post file was published: %v", err)
+		}
 	}
 }

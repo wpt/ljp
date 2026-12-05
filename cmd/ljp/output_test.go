@@ -40,7 +40,7 @@ func captureStdout(t *testing.T, fn func()) []byte {
 
 func TestMakePostWriter_DirJSON(t *testing.T) {
 	dir := t.TempDir()
-	writer, err := makePostWriter(dir, true, false)
+	writer, err := makePostWriter(dir, true, false, archiveOptions{})
 	if err != nil {
 		t.Fatalf("makePostWriter: %v", err)
 	}
@@ -73,7 +73,7 @@ func TestMakePostWriter_DirJSON(t *testing.T) {
 
 func TestMakePostWriter_DirRender(t *testing.T) {
 	dir := t.TempDir()
-	writer, err := makePostWriter(dir, false, true)
+	writer, err := makePostWriter(dir, false, true, archiveOptions{})
 	if err != nil {
 		t.Fatalf("makePostWriter: %v", err)
 	}
@@ -93,7 +93,7 @@ func TestMakePostWriter_DirRender(t *testing.T) {
 
 func TestMakePostWriter_DirAtomicRename(t *testing.T) {
 	dir := t.TempDir()
-	writer, err := makePostWriter(dir, false, false)
+	writer, err := makePostWriter(dir, false, false, archiveOptions{})
 	if err != nil {
 		t.Fatalf("makePostWriter: %v", err)
 	}
@@ -112,10 +112,25 @@ func TestMakePostWriter_DirAtomicRename(t *testing.T) {
 	}
 }
 
+func TestWritePostDoesNotClobberExistingTempSibling(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "post.json")
+	sibling := path + ".tmp"
+	if err := os.WriteFile(sibling, []byte("keep"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePost(&lj.Post{ID: 1}, path, false, false); err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(sibling)
+	if err != nil || string(content) != "keep" {
+		t.Fatalf("sibling = %q, err = %v", content, err)
+	}
+}
+
 func TestMakePostWriter_StdoutJSONL(t *testing.T) {
 	posts := []*lj.Post{{ID: 1, Title: "a"}, {ID: 2, Title: "b"}}
 	out := captureStdout(t, func() {
-		writer, err := makePostWriter("", false, false)
+		writer, err := makePostWriter("", false, false, archiveOptions{})
 		if err != nil {
 			t.Fatalf("makePostWriter: %v", err)
 		}
@@ -141,7 +156,7 @@ func TestMakePostWriter_StdoutPrettyHonored(t *testing.T) {
 	// Regression: --pretty used to silently no-op on stdout. With one post the
 	// output should be indented (multi-line) even on stdout.
 	out := captureStdout(t, func() {
-		writer, err := makePostWriter("", true, false)
+		writer, err := makePostWriter("", true, false, archiveOptions{})
 		if err != nil {
 			t.Fatalf("makePostWriter: %v", err)
 		}
@@ -164,7 +179,7 @@ func TestMakePostWriter_MkdirAllFailure(t *testing.T) {
 		t.Fatalf("setup: %v", err)
 	}
 	bad := filepath.Join(parent, "child") // cannot mkdir under a regular file
-	_, err := makePostWriter(bad, false, false)
+	_, err := makePostWriter(bad, false, false, archiveOptions{})
 	if err == nil {
 		t.Errorf("expected construction error for unmakeable dir %q", bad)
 	}
@@ -172,7 +187,7 @@ func TestMakePostWriter_MkdirAllFailure(t *testing.T) {
 
 func TestMakeSyncPostWriter_Concurrent(t *testing.T) {
 	dir := t.TempDir()
-	writer, err := makeSyncPostWriter(dir, false, false)
+	writer, err := makeSyncPostWriter(dir, false, false, archiveOptions{})
 	if err != nil {
 		t.Fatalf("makeSyncPostWriter: %v", err)
 	}
@@ -213,7 +228,7 @@ func TestMakeSyncPostWriter_MkdirAllFailure(t *testing.T) {
 		t.Fatalf("setup: %v", err)
 	}
 	bad := filepath.Join(parent, "child")
-	w, err := makeSyncPostWriter(bad, false, false)
+	w, err := makeSyncPostWriter(bad, false, false, archiveOptions{})
 	if err == nil {
 		t.Errorf("expected construction error from sync wrapper, got nil")
 	}

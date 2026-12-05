@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,7 +27,7 @@ func newJSONEncoder(w io.Writer, pretty bool) *json.Encoder {
 // makePostWriter returns a writer closure for the current output mode.
 // Construction-time errors (e.g. MkdirAll failure) are returned now, not
 // silently captured into every per-post call.
-func makePostWriter(dir string, pretty bool, render bool) (func(*lj.Post) error, error) {
+func makePostWriter(dir string, pretty bool, render bool, options archiveOptions) (func(*lj.Post) error, error) {
 	if dir != "" {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			return nil, fmt.Errorf("creating output dir: %w", err)
@@ -36,7 +37,7 @@ func makePostWriter(dir string, pretty bool, render bool) (func(*lj.Post) error,
 			ext = ".html"
 		}
 		return func(p *lj.Post) error {
-			return writePostFile(dir, ext, p, pretty, render)
+			return writePostFile(dir, ext, p, pretty, render, options)
 		}, nil
 	}
 	if render {
@@ -50,24 +51,24 @@ func makePostWriter(dir string, pretty bool, render bool) (func(*lj.Post) error,
 	}, nil
 }
 
-// writeFileAtomic writes to final via a sibling .tmp file + rename, so a
+// writeFileAtomic writes to final via a unique sibling temp file, so a
 // crashed/cancelled run can't leave a half-written file at final. Shared by
 // the per-post writers and the archive index writer so both get identical
 // crash-atomicity. Not fsynced (program-crash atomicity only, not power-loss
 // durability).
 func writeFileAtomic(final string, write func(io.Writer) error) error {
-	tmp := final + ".tmp"
-	f, err := os.Create(tmp)
+	tmp := filepath.Join(filepath.Dir(final), ".ljp-"+rand.Text()+".tmp")
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0666)
 	if err != nil {
 		return err
 	}
+	defer os.Remove(tmp)
 	writeErr := write(f)
 	closeErr := f.Close()
 	if writeErr == nil {
 		writeErr = closeErr
 	}
 	if writeErr != nil {
-		_ = os.Remove(tmp)
 		return writeErr
 	}
 	return os.Rename(tmp, final)
@@ -75,13 +76,29 @@ func writeFileAtomic(final string, write func(io.Writer) error) error {
 
 // writePostFile writes a single post to {dir}/{id}{ext} atomically, so a
 // half-written file can't block --resume.
-func writePostFile(dir, ext string, p *lj.Post, pretty, render bool) error {
+func writePostFile(dir, ext string, p *lj.Post, pretty, render bool, options archiveOptions) error {
 	final := filepath.Join(dir, fmt.Sprintf("%d%s", p.ID, ext))
 	return writeFileAtomic(final, func(w io.Writer) error {
+		state := archiveState{archiveOptions: options, HasReplies: len(p.Comments) > 0}
+		if p.HasMissingImages() {
+			state.ImagePath = ""
+		}
 		if render {
+			if state != (archiveState{}) {
+				header, err := json.Marshal(state)
+				if err != nil {
+					return err
+				}
+				if _, err := fmt.Fprintf(w, "%s%s -->\n", archiveHeader, header); err != nil {
+					return err
+				}
+			}
 			return lj.RenderPost(w, p)
 		}
-		return newJSONEncoder(w, pretty).Encode(p)
+		return newJSONEncoder(w, pretty).Encode(struct {
+			State archiveState `json:"_ljp,omitzero"`
+			*lj.Post
+		}{state, p})
 	})
 }
 
@@ -108,8 +125,8 @@ func writePost(post *lj.Post, output string, pretty bool, render bool) error {
 }
 
 // makeSyncPostWriter wraps makePostWriter with a mutex for concurrent use.
-func makeSyncPostWriter(dir string, pretty bool, render bool) (func(*lj.Post) error, error) {
-	inner, err := makePostWriter(dir, pretty, render)
+func makeSyncPostWriter(dir string, pretty bool, render bool, options archiveOptions) (func(*lj.Post) error, error) {
+	inner, err := makePostWriter(dir, pretty, render, options)
 	if err != nil {
 		return nil, err
 	}

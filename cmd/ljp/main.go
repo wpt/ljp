@@ -160,7 +160,8 @@ func main() {
 		if *render {
 			resumeExt = ".html"
 		}
-		ids, err := scanExistingPosts(*dir, resumeExt)
+		ids, err := scanExistingPosts(*dir, resumeExt,
+			archiveOptionsFor(client, *comments || *latestWithComments > 0), *latestWithComments > 0)
 		if err != nil {
 			exit(ctx, fmt.Errorf("scanning resume dir %s: %w", *dir, err))
 		}
@@ -232,6 +233,10 @@ func main() {
 		return
 	}
 
+	if client.SkipIDs[id] {
+		maybeWriteArchiveIndex(*render, *dir, user)
+		return
+	}
 	fmt.Fprintf(os.Stderr, "Fetching post %s/%d...\n", user, id)
 	post, err := lj.ParsePost(ctx, client, user, id)
 	if err != nil {
@@ -249,7 +254,7 @@ func main() {
 
 	if *dir != "" {
 		// Honour --dir for a single post too: write {dir}/{id}.json|.html.
-		onPost, err := makePostWriter(*dir, *pretty, *render)
+		onPost, err := makePostWriter(*dir, *pretty, *render, archiveOptionsFor(client, *comments))
 		if err != nil {
 			exit(ctx, err)
 		}
@@ -417,7 +422,7 @@ func runSelectionMode(ctx context.Context, client *lj.Client, user string, sel *
 	if len(filtered) > 1 {
 		runParallel(ctx, client, user, filtered, comments, dir, pretty, render)
 	} else {
-		onPost, err := makePostWriter(dir, pretty, render)
+		onPost, err := makePostWriter(dir, pretty, render, archiveOptionsFor(client, comments))
 		if err != nil {
 			exit(ctx, err)
 		}
@@ -437,7 +442,7 @@ func runSelectionMode(ctx context.Context, client *lj.Client, user string, sel *
 }
 
 func runLatestWithComments(ctx context.Context, client *lj.Client, user string, n int, dir string, pretty bool, render bool) {
-	onPost, err := makeSyncPostWriter(dir, pretty, render)
+	onPost, err := makeSyncPostWriter(dir, pretty, render, archiveOptionsFor(client, true))
 	if err != nil {
 		exit(ctx, err)
 	}
@@ -663,7 +668,7 @@ func fetchAndWrite(ctx context.Context, client *lj.Client, user string, id int, 
 
 func runParallel(ctx context.Context, client *lj.Client, user string, ids []int, comments bool, dir string, pretty bool, render bool) {
 	workers := max(1, min(client.HTTPConcurrency, len(ids)))
-	onPost, err := makeSyncPostWriter(dir, pretty, render)
+	onPost, err := makeSyncPostWriter(dir, pretty, render, archiveOptionsFor(client, comments))
 	if err != nil {
 		exit(ctx, err)
 	}
@@ -763,40 +768,4 @@ func newCLILogger(verbose bool) *slog.Logger {
 		},
 	}
 	return slog.New(slog.NewTextHandler(os.Stderr, opts))
-}
-
-// scanExistingPosts reads a directory for {id}{ext} files (ext is the current
-// run's output extension, ".json" or ".html") and returns their IDs. Empty
-// files (e.g. from a crashed run) and subdirectories are ignored. A missing
-// directory yields an empty map and no error; any other ReadDir failure is
-// reported so the caller can decide whether to bail.
-func scanExistingPosts(dir, ext string) (map[int]bool, error) {
-	ids := make(map[int]bool)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return ids, nil
-		}
-		return nil, err
-	}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		name := e.Name()
-		if filepath.Ext(name) != ext {
-			continue
-		}
-		id, err := strconv.Atoi(strings.TrimSuffix(name, ext))
-		if err != nil || id <= 0 {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil || info.Size() == 0 {
-			// Treat 0-byte files (crashed mid-write) as not-yet-downloaded.
-			continue
-		}
-		ids[id] = true
-	}
-	return ids, nil
 }
