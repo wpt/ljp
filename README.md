@@ -4,9 +4,8 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/wpt/ljp/pkg/lj.svg)](https://pkg.go.dev/github.com/wpt/ljp/pkg/lj)
 [![Go Report Card](https://goreportcard.com/badge/github.com/wpt/ljp)](https://goreportcard.com/report/github.com/wpt/ljp)
 
-Archive public LiveJournal journals — posts, full comment threads, and inline
-images — to JSON, Markdown, plain text, or a browsable offline HTML archive.
-No login required. Resumable.
+Archive public LiveJournal posts, comment threads, and images as JSON or
+browsable HTML. JSON bodies can contain HTML, Markdown, or plain text.
 
 Ships as a CLI (`ljp`) and a Go library (`pkg/lj`).
 
@@ -38,6 +37,10 @@ ljp --resume --render --comments --images ./archive/img --dir ./archive/posts ne
 Open `archive/posts/index.html` in a browser. Image links are relative to the
 post files, so the archive keeps working when moved or copied elsewhere.
 
+`--resume` retries posts whose requested comments or images were left
+incomplete. When continuing an older archive with `--comments` or `--images`,
+ljp may fetch posts again to verify what was saved.
+
 ## Choosing posts
 
 The second argument selects posts; without it, the whole journal is fetched.
@@ -67,17 +70,20 @@ ljp --latest 5 --dir ./posts news      # 5 newest posts
 ljp --latest-with-comments 5 --dir ./posts news   # 5 newest posts that have comments
 ```
 
+`--last` and `--latest` use the same ordering by post date with XML-RPC.
+The HTML fallback uses post IDs.
+
 ## Flags
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--comments` | off | Include the comment tree |
 | `--format html\|markdown\|text` | `html` | Format of post and comment bodies |
-| `--images <dir>` | — | Download images from posts and comments into `<dir>` and point `<img src>` at the local copies |
-| `--render` | off | Write a styled HTML page instead of JSON (needs `-o` or `--dir` for more than one post) |
+| `--images <dir>` | — | Download post and comment images and comment avatars into `<dir>` |
+| `--render` | off | Write HTML instead of JSON. Use `--dir` for multiple posts |
 | `--dir <dir>` | — | One file per post: `{id}.json`, or `{id}.html` with `--render` (plus `index.html`) |
 | `-o <file>` | stdout | Output file, for a single post |
-| `--resume` | off | With `--dir`: skip posts already saved there in the current output format |
+| `--resume` | off | With `--dir`: skip posts already saved with the requested content |
 | `--pretty` | `true` | Indented JSON; `--pretty=false` for one compact object per line |
 | `--concurrency <N>` | `30` | Maximum parallel HTTP connections |
 | `--count`, `--first`, `--last` | | See [Choosing posts](#choosing-posts) |
@@ -137,26 +143,15 @@ to stdout as a stream of JSON objects (JSONL with `--pretty=false`).
   Deleted comments without replies are left out.
 - `date_unix` of a post is approximate: LJ shows post times without a time
   zone, so they are read as UTC. Comment times are exact.
+- A post's `author` is the poster's login from the entry header. The journal
+  name is used when the header does not identify the poster.
 - `subject`, `userpic`, `og`, `tags`, and `children` are omitted when empty.
 
 `--format markdown` and `--format text` convert both post and comment bodies;
 line breaks from the original survive in both.
 
-## Be gentle with LiveJournal
-
-LJ blocks addresses that scrape too hard. The symptoms escalate from
-occasional `connection reset by peer`, through timeouts, to every connection
-failing — for about an hour, from every machine behind the same public IP.
-It looks exactly like an LJ outage.
-
-- For a short job the default `--concurrency 30` is fine.
-- For a whole large journal with comments, use `--concurrency 10`.
-- If you are already blocked, stop and wait an hour; retrying only extends it.
-
-ljp keeps the request count low on its own: the post list comes from LJ's
-XML-RPC interface (one request per 50 posts), comment threads are fetched
-by thread rather than 15 comments per page, and posts without comments cost
-no comment request at all.
+With `--images`, unavailable images keep their source links. The post is saved
+and the next `--resume` run retries its media.
 
 ## Limitations
 
@@ -167,8 +162,13 @@ no comment request at all.
   journal pages. Then `--count` and ordinal selectors use LJ's own index
   pages, which drop the oldest posts of large journals (ljp prints a warning),
   and listing a whole journal takes one request per month since 1999.
-- If the comment-thread endpoint is unavailable, comments are still all
-  fetched, but without nesting (a warning is logged).
+- If XML-RPC returns an empty first page or fills a page with one timestamp,
+  ljp checks the monthly archives. A failed month in that check is an error.
+- If the first threaded comment page is unusable, ljp tries the flat comment
+  view. A warning indicates that reply nesting is unavailable. Failures later
+  in the comment fetch leave the post eligible for retry.
+- For large archives with comments, use `--concurrency 10` to limit concurrent
+  connections to LiveJournal.
 
 ## Library
 
@@ -216,7 +216,7 @@ err = lj.WalkPostIndex(ctx, client, "news", func(m lj.PostMeta) bool {
 _, _ = lj.FetchFullPostIndex(ctx, client, "news")                     // every post
 _, _ = lj.FetchMonthlyPostIndex(ctx, client, "news", 2019, 5, 2019, 6) // May–June 2019
 _, _ = lj.FindFirstPostID(ctx, client, "news")                        // oldest post
-_, _ = lj.FindLastPostID(ctx, client, "news")                         // newest post
+_, _ = lj.FindLastPostID(ctx, client, "news")                         // highest ID on the first journal page
 
 // Render a post as a standalone HTML page
 _ = lj.RenderPost(os.Stdout, post)

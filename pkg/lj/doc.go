@@ -17,17 +17,17 @@
 // [ParseComments] returns the full reply tree. It reads the __rpc_get_thread
 // endpoint (expand_all=1) that LiveJournal's own "expand" links use: paged by
 // root threads, with every body and parent link, and with collapsed subtrees
-// unfolded per thread. If that endpoint is unusable it falls back to the
-// ?view=flat pages, which carry every body but no parent links, so the
-// fallback result is flat. Deleted comments survive only as placeholders
+// unfolded per thread. If the first threaded page is unusable it falls back
+// to the ?view=flat pages, which carry bodies without parent links. Failures
+// later in the fetch return an error. Deleted comments survive as placeholders
 // ([Comment.Deleted], empty body) where they still hold live replies.
 //
 // # Indexing
 //
-// [WalkPostIndex] lists a journal newest → oldest through XML-RPC getevents:
-// 50 posts per request, with exact reply counts. [FetchFullPostIndex] uses it
-// and falls back to walking /YYYY/MM/ monthly archive pages (one request per
-// month since 1999, tolerant of individual failed months).
+// [WalkPostIndex] lists a journal newest first through XML-RPC getevents,
+// with up to 50 posts per request. [FetchFullPostIndex] falls back to monthly
+// archives. When XML-RPC explicitly reports [ErrIncompletePostIndex], a
+// failed month is an error, as in [FetchArchivedPostIndex].
 // [FetchMonthlyPostIndex] walks an explicit month range and errors if any
 // requested month fails. [FetchPostIndex] paginates ?skip=N — cheap, but LJ
 // caps it and very old posts are missing from it. [Client.SetBaseURL] (for a
@@ -44,11 +44,11 @@
 //
 // # Image download
 //
-// Set [Client.ImagesDir] to a writable directory and ParsePost will fetch
-// every http(s) <img src> in the post body — and ParseComments in every
-// comment body — to {dir}/{sha256_16hex}.{ext}, rewriting src to the local
-// path. Skipped for [FormatText], where the rewritten src would be discarded.
-// data:/javascript:/vbscript: URIs and non-http(s) URLs are skipped.
+// Set [Client.ImagesDir] to a writable directory to download inline and
+// responsive images in post and comment bodies, and comment avatars.
+// Files are named {sha256_16hex}.{ext} using the detected image type.
+// Failed sources are kept and reported by [Post.HasMissingImages] once the
+// comments are attached. Image downloads are skipped for [FormatText].
 //
 // [Client.ImagesDir] says where bytes are written; [Client.ImagesRef] says what
 // prefix goes into the rewritten src, and defaults to ImagesDir. Set ImagesRef
